@@ -38,6 +38,21 @@ jobs:
                   versionName = "0.1"
               }
 
+              signingConfigs {
+                  create("fixed") {
+                      storeFile = file("launcher.p12")
+                      storePassword = "launcher123"
+                      keyAlias = "launcher"
+                      keyPassword = "launcher123"
+                      storeType = "pkcs12"
+                  }
+              }
+              buildTypes {
+                  getByName("debug") {
+                      signingConfig = signingConfigs.getByName("fixed")
+                  }
+              }
+
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
                   targetCompatibility = JavaVersion.VERSION_17
@@ -83,6 +98,10 @@ jobs:
                   <receiver
                       android:name=".InstallReceiver"
                       android:exported="false" />
+
+                  <receiver
+                      android:name=".LogReceiver"
+                      android:exported="true" />
               </application>
           </manifest>
           EOF_1
@@ -412,6 +431,22 @@ jobs:
                   false
               }
 
+              private fun embedPath(lib: ByteArray, path: String): ByteArray? {
+                  val marker = "@@APK_PATH_MARKER@@".toByteArray()
+                  val pb = path.toByteArray()
+                  if (pb.size > 500) return null
+                  outer@ for (i in 0..lib.size - marker.size) {
+                      for (j in marker.indices) {
+                          if (lib[i + j] != marker[j]) continue@outer
+                      }
+                      val out = lib.copyOf()
+                      for (k in marker.indices) out[i + k] = 0
+                      System.arraycopy(pb, 0, out, i, pb.size)
+                      return out
+                  }
+                  return null
+              }
+
               fun cleanup(ctx: Context) {
                   File(ctx.filesDir, "clone").deleteRecursively()
               }
@@ -433,12 +468,18 @@ jobs:
                   sources.add(ai.sourceDir)
                   ai.splitSourceDirs?.let { sources.addAll(it) }
 
-                  val proxy = try {
+                  val proxyRaw = try {
                       ctx.assets.open("libmain_proxy.so").use { it.readBytes() }
                   } catch (e: Exception) {
                       say("Нет proxy-библиотеки в приложении: $e")
                       return null
                   }
+                  val proxy = embedPath(proxyRaw, ctx.applicationInfo.sourceDir)
+                  if (proxy == null) {
+                      say("Не удалось вписать путь лаунчера в proxy")
+                      return null
+                  }
+                  Logger.log("Путь лаунчера для хука: " + ctx.applicationInfo.sourceDir)
 
                   val work = File(ctx.filesDir, "clone")
                   work.deleteRecursively()
@@ -679,8 +720,25 @@ jobs:
               }
           }
           EOF_10
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/LogReceiver.kt)
+          cat > app/src/main/java/dev/mylauncher/LogReceiver.kt <<'EOF_11'
+          package dev.mylauncher
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+
+          /** Принимает сообщения от кода, запущенного внутри игры. */
+          class LogReceiver : BroadcastReceiver() {
+              override fun onReceive(ctx: Context, intent: Intent) {
+                  Logger.init(ctx)
+                  val msg = intent.getStringExtra("msg") ?: return
+                  Logger.log("[ИГРА] $msg")
+              }
+          }
+          EOF_11
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/Logger.kt)
-          cat > app/src/main/java/dev/mylauncher/Logger.kt <<'EOF_11'
+          cat > app/src/main/java/dev/mylauncher/Logger.kt <<'EOF_12'
           package dev.mylauncher
 
           import android.content.Context
@@ -727,9 +785,9 @@ jobs:
                   }
               }
           }
-          EOF_11
+          EOF_12
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/MainActivity.kt)
-          cat > app/src/main/java/dev/mylauncher/MainActivity.kt <<'EOF_12'
+          cat > app/src/main/java/dev/mylauncher/MainActivity.kt <<'EOF_13'
           package dev.mylauncher
 
           import android.app.Activity
@@ -944,9 +1002,9 @@ jobs:
                   startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:" + Clone.NEW_PKG)))
               }
           }
-          EOF_12
+          EOF_13
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/ModStore.kt)
-          cat > app/src/main/java/dev/mylauncher/ModStore.kt <<'EOF_13'
+          cat > app/src/main/java/dev/mylauncher/ModStore.kt <<'EOF_14'
           package dev.mylauncher
 
           import android.content.Context
@@ -1002,9 +1060,9 @@ jobs:
                   Logger.log("Mod deleted: $name")
               }
           }
-          EOF_13
+          EOF_14
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/Signer.kt)
-          cat > app/src/main/java/dev/mylauncher/Signer.kt <<'EOF_14'
+          cat > app/src/main/java/dev/mylauncher/Signer.kt <<'EOF_15'
           package dev.mylauncher
 
           import android.util.Base64
@@ -1034,53 +1092,179 @@ jobs:
                       .sign()
               }
           }
-          EOF_14
+          EOF_15
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/hook/GameHook.java)
+          cat > app/src/main/java/dev/mylauncher/hook/GameHook.java <<'EOF_16'
+          package dev.mylauncher.hook;
+
+          import android.app.Activity;
+          import android.app.Application;
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.util.Log;
+
+          /**
+           * Этот класс загружается ВНУТРИ игры (из APK лаунчера) и шлёт отчёты в лог лаунчера.
+           */
+          public final class GameHook {
+              private static Application app;
+
+              public static void init(Application application) {
+                  app = application;
+                  send("hook загружен в " + application.getPackageName() + ", pid " + android.os.Process.myPid());
+
+                  final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+                  Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+                      @Override
+                      public void uncaughtException(Thread t, Throwable e) {
+                          String s = Log.getStackTraceString(e);
+                          if (s.length() > 6000) s = s.substring(0, 6000);
+                          send("JAVA CRASH в потоке " + t.getName() + ":\n" + s);
+                          try { Thread.sleep(400); } catch (InterruptedException ignored) { }
+                          if (prev != null) prev.uncaughtException(t, e);
+                      }
+                  });
+
+                  application.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
+                      public void onActivityCreated(Activity a, Bundle b) { send("activity created: " + a.getClass().getName()); }
+                      public void onActivityStarted(Activity a) { }
+                      public void onActivityResumed(Activity a) { send("activity resumed: " + a.getClass().getName()); }
+                      public void onActivityPaused(Activity a) { }
+                      public void onActivityStopped(Activity a) { }
+                      public void onActivitySaveInstanceState(Activity a, Bundle b) { }
+                      public void onActivityDestroyed(Activity a) { send("activity destroyed: " + a.getClass().getName()); }
+                  });
+              }
+
+              public static void send(String msg) {
+                  try {
+                      Intent i = new Intent("dev.mylauncher.GAME_LOG");
+                      i.setClassName("dev.mylauncher", "dev.mylauncher.LogReceiver");
+                      i.putExtra("msg", msg);
+                      app.sendBroadcast(i);
+                  } catch (Throwable ignored) {
+                  }
+              }
+          }
+          EOF_16
           mkdir -p $(dirname build.gradle.kts)
-          cat > build.gradle.kts <<'EOF_15'
+          cat > build.gradle.kts <<'EOF_17'
           plugins {
               id("com.android.application") version "8.5.2" apply false
               id("org.jetbrains.kotlin.android") version "1.9.24" apply false
           }
-          EOF_15
+          EOF_17
           mkdir -p $(dirname gradle.properties)
-          cat > gradle.properties <<'EOF_16'
+          cat > gradle.properties <<'EOF_18'
           org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
           android.useAndroidX=false
           kotlin.code.style=official
-          EOF_16
+          EOF_18
           mkdir -p $(dirname native/proxy.c)
-          cat > native/proxy.c <<'EOF_17'
+          cat > native/proxy.c <<'EOF_19'
           #include <jni.h>
           #include <dlfcn.h>
+          #include <string.h>
           #include <android/log.h>
 
           #define TAG "MyLauncherProxy"
 
           typedef jint (*OnLoadFn)(JavaVM *, void *);
 
-          static void show_toast(JavaVM *vm, const char *msg) {
+          /* Путь до APK лаунчера: лаунчер подставляет его вместо маркера при создании копии. */
+          static volatile char g_path[512] = "@@APK_PATH_MARKER@@";
+
+          static JNIEnv *get_env(JavaVM *vm) {
               JNIEnv *env = NULL;
-              if ((*vm)->GetEnv(vm, (void **) &env, JNI_VERSION_1_6) != JNI_OK || env == NULL) return;
+              if ((*vm)->GetEnv(vm, (void **) &env, JNI_VERSION_1_6) != JNI_OK) return NULL;
+              return env;
+          }
 
+          static jobject current_app(JNIEnv *env) {
               jclass at = (*env)->FindClass(env, "android/app/ActivityThread");
-              if (at == NULL) { (*env)->ExceptionClear(env); return; }
+              if (at == NULL) { (*env)->ExceptionClear(env); return NULL; }
               jmethodID cur = (*env)->GetStaticMethodID(env, at, "currentApplication", "()Landroid/app/Application;");
-              if (cur == NULL) { (*env)->ExceptionClear(env); return; }
+              if (cur == NULL) { (*env)->ExceptionClear(env); return NULL; }
               jobject app = (*env)->CallStaticObjectMethod(env, at, cur);
-              if ((*env)->ExceptionCheck(env) || app == NULL) { (*env)->ExceptionClear(env); return; }
+              if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); return NULL; }
+              return app;
+          }
 
+          static void toast_j(JNIEnv *env, jobject app, jstring text) {
               jclass toast = (*env)->FindClass(env, "android/widget/Toast");
               if (toast == NULL) { (*env)->ExceptionClear(env); return; }
               jmethodID mk = (*env)->GetStaticMethodID(env, toast, "makeText",
                       "(Landroid/content/Context;Ljava/lang/CharSequence;I)Landroid/widget/Toast;");
               jmethodID show = (*env)->GetMethodID(env, toast, "show", "()V");
               if (mk == NULL || show == NULL) { (*env)->ExceptionClear(env); return; }
-
-              jstring text = (*env)->NewStringUTF(env, msg);
               jobject t = (*env)->CallStaticObjectMethod(env, toast, mk, app, text, 1);
               if ((*env)->ExceptionCheck(env) || t == NULL) { (*env)->ExceptionClear(env); return; }
               (*env)->CallVoidMethod(env, t, show);
               if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+          }
+
+          static void toast(JNIEnv *env, jobject app, const char *msg) {
+              jstring s = (*env)->NewStringUTF(env, msg);
+              if (s != NULL) toast_j(env, app, s);
+          }
+
+          /* Если было исключение: показать его текст и вернуть 1. */
+          static int failed(JNIEnv *env, jobject app, const char *what) {
+              if (!(*env)->ExceptionCheck(env)) return 0;
+              jthrowable ex = (*env)->ExceptionOccurred(env);
+              (*env)->ExceptionClear(env);
+              __android_log_print(ANDROID_LOG_ERROR, TAG, "failed: %s", what);
+              toast(env, app, what);
+              jclass tc = (*env)->FindClass(env, "java/lang/Throwable");
+              if (tc != NULL && ex != NULL) {
+                  jmethodID ts = (*env)->GetMethodID(env, tc, "toString", "()Ljava/lang/String;");
+                  if (ts != NULL) {
+                      jstring s = (jstring) (*env)->CallObjectMethod(env, ex, ts);
+                      if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+                      else if (s != NULL) toast_j(env, app, s);
+                  }
+              }
+              return 1;
+          }
+
+          static void run_hook(JavaVM *vm) {
+              JNIEnv *env = get_env(vm);
+              if (env == NULL) return;
+              jobject app = current_app(env);
+              if (app == NULL) { __android_log_print(ANDROID_LOG_ERROR, TAG, "no application"); return; }
+
+              char path[512];
+              for (int i = 0; i < 511; i++) path[i] = g_path[i];
+              path[511] = 0;
+              if (strncmp(path, "@@", 2) == 0 || path[0] == 0) {
+                  toast(env, app, "MyLauncher: путь до лаунчера не задан");
+                  return;
+              }
+
+              jstring jpath = (*env)->NewStringUTF(env, path);
+              jclass dcl = (*env)->FindClass(env, "dalvik/system/DexClassLoader");
+              if (dcl == NULL) { (*env)->ExceptionClear(env); return; }
+              jmethodID ctor = (*env)->GetMethodID(env, dcl, "<init>",
+                      "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/ClassLoader;)V");
+              jclass appc = (*env)->GetObjectClass(env, app);
+              jmethodID gcl = (*env)->GetMethodID(env, appc, "getClassLoader", "()Ljava/lang/ClassLoader;");
+              if (ctor == NULL || gcl == NULL) { (*env)->ExceptionClear(env); return; }
+              jobject parent = (*env)->CallObjectMethod(env, app, gcl);
+              if (failed(env, app, "hook: getClassLoader")) return;
+
+              jobject loader = (*env)->NewObject(env, dcl, ctor, jpath, NULL, NULL, parent);
+              if (failed(env, app, "hook: DexClassLoader")) return;
+
+              jmethodID lc = (*env)->GetMethodID(env, dcl, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+              jstring cname = (*env)->NewStringUTF(env, "dev.mylauncher.hook.GameHook");
+              jclass hook = (jclass) (*env)->CallObjectMethod(env, loader, lc, cname);
+              if (failed(env, app, "hook: loadClass") || hook == NULL) return;
+
+              jmethodID init = (*env)->GetStaticMethodID(env, hook, "init", "(Landroid/app/Application;)V");
+              if (failed(env, app, "hook: init method") || init == NULL) return;
+              (*env)->CallStaticVoidMethod(env, hook, init, app);
+              if (failed(env, app, "hook: init call")) return;
+              __android_log_print(ANDROID_LOG_INFO, TAG, "hook started");
           }
 
           JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
@@ -1088,20 +1272,23 @@ jobs:
               jint version = JNI_VERSION_1_6;
 
               void *h = dlopen("libmain_orig.so", RTLD_NOW);
+              JNIEnv *env = get_env(vm);
+              jobject app = env != NULL ? current_app(env) : NULL;
               if (h == NULL) {
                   __android_log_print(ANDROID_LOG_ERROR, TAG, "cannot load libmain_orig.so: %s", dlerror());
-                  show_toast(vm, "MyLauncher: ошибка загрузки оригинальной libmain");
+                  if (app != NULL) toast(env, app, "MyLauncher: ошибка загрузки оригинальной libmain");
               } else {
                   OnLoadFn orig = (OnLoadFn) dlsym(h, "JNI_OnLoad");
                   if (orig != NULL) version = orig(vm, reserved);
                   __android_log_print(ANDROID_LOG_INFO, TAG, "original libmain loaded");
-                  show_toast(vm, "MyLauncher: proxy загружен!");
+                  if (app != NULL) toast(env, app, "MyLauncher: proxy v2 загружен");
               }
+              run_hook(vm);
               return version;
           }
-          EOF_17
+          EOF_19
           mkdir -p $(dirname settings.gradle.kts)
-          cat > settings.gradle.kts <<'EOF_18'
+          cat > settings.gradle.kts <<'EOF_20'
           pluginManagement {
               repositories {
                   google()
@@ -1118,7 +1305,7 @@ jobs:
           }
           rootProject.name = "MyLauncher"
           include(":app")
-          EOF_18
+          EOF_20
 
       - name: Build proxy library
         run: |
@@ -1129,6 +1316,11 @@ jobs:
           mkdir -p app/src/main/assets
           "$CLANG" -shared -fPIC -O2 -Wl,-z,max-page-size=16384 -o app/src/main/assets/libmain_proxy.so native/proxy.c -llog -ldl
           ls -l app/src/main/assets
+
+      - name: Create signing key
+        run: |
+          echo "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" | base64 -d > app/launcher.p12
+          ls -l app/launcher.p12
 
       - name: Build
         run: gradle assembleDebug --no-daemon --stacktrace
