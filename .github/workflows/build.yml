@@ -1114,11 +1114,11 @@ jobs:
            */
           public final class GameHook {
               private static Application app;
+              private static volatile boolean signInHubSeen = false;
 
               public static void init(Application application) {
                   app = application;
                   send("hook загружен в " + application.getPackageName() + ", pid " + android.os.Process.myPid());
-                  startLogcatWatcher();
 
                   final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
                   Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
@@ -1133,46 +1133,53 @@ jobs:
                   });
 
                   application.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
-                      public void onActivityCreated(Activity a, Bundle b) { send("activity created: " + a.getClass().getName()); }
+                      public void onActivityCreated(Activity a, Bundle b) {
+                          send("activity created: " + a.getClass().getName());
+                      }
                       public void onActivityStarted(Activity a) { }
-                      public void onActivityResumed(Activity a) { send("activity resumed: " + a.getClass().getName()); }
+                      public void onActivityResumed(Activity a) {
+                          send("activity resumed: " + a.getClass().getName());
+                      }
                       public void onActivityPaused(Activity a) { }
                       public void onActivityStopped(Activity a) { }
                       public void onActivitySaveInstanceState(Activity a, Bundle b) { }
-                      public void onActivityDestroyed(Activity a) { send("activity destroyed: " + a.getClass().getName()); }
+                      public void onActivityDestroyed(Activity a) {
+                          String name = a.getClass().getName();
+                          send("activity destroyed: " + name);
+                          if (name.contains("SignInHubActivity") || name.contains("GoogleSignIn")) {
+                              signInHubSeen = true;
+                              // Даём системе долю секунды дописать свои строки, затем снимаем журнал.
+                              new Thread(new Runnable() {
+                                  public void run() {
+                                      try { Thread.sleep(500); } catch (InterruptedException ignored) { }
+                                      dumpRecentLog("после закрытия окна выбора Google-аккаунта");
+                                  }
+                              }).start();
+                          }
+                      }
                   });
               }
 
-              private static void startLogcatWatcher() {
-                  final String[] keywords = {
-                      "signin", "sign-in", "googleauth", "googlesignin", "auth", "playgames",
-                      "developer_error", "status{statuscode", "eos", "oauth"
-                  };
-                  Thread t = new Thread(new Runnable() {
-                      @Override
-                      public void run() {
-                          try {
-                              Process p = Runtime.getRuntime().exec(
-                                  new String[]{"logcat", "-v", "brief", "--pid=" + android.os.Process.myPid()});
-                              java.io.BufferedReader r = new java.io.BufferedReader(
-                                  new java.io.InputStreamReader(p.getInputStream()));
-                              String line;
-                              while ((line = r.readLine()) != null) {
-                                  String lower = line.toLowerCase();
-                                  for (String k : keywords) {
-                                      if (lower.contains(k)) {
-                                          send("LOGCAT: " + line);
-                                          break;
-                                      }
-                                  }
-                              }
-                          } catch (Throwable e) {
-                              send("logcat watcher failed: " + e);
-                          }
+              /** Снимает последние строки системного журнала ЭТОГО процесса и шлёт их в лог лаунчера целиком. */
+              private static void dumpRecentLog(String reason) {
+                  send("== LOGDUMP (" + reason + ") ==");
+                  try {
+                      Process p = Runtime.getRuntime().exec(
+                          new String[]{"logcat", "-d", "-t", "400", "-v", "brief", "--pid=" + android.os.Process.myPid()});
+                      java.io.BufferedReader r = new java.io.BufferedReader(
+                          new java.io.InputStreamReader(p.getInputStream()));
+                      String line;
+                      int count = 0;
+                      while ((line = r.readLine()) != null && count < 400) {
+                          // Пропускаем совсем неинформативный шум от самого Unity-рендера.
+                          if (line.contains("Unity   : PlayerCon") || line.contains("Unity   : Shader")) continue;
+                          send("LOG| " + line);
+                          count++;
                       }
-                  }, "mylauncher-logcat");
-                  t.setDaemon(true);
-                  t.start();
+                      send("== LOGDUMP END (" + count + " строк) ==");
+                  } catch (Throwable e) {
+                      send("dumpRecentLog failed: " + e);
+                  }
               }
 
               public static void send(String msg) {
