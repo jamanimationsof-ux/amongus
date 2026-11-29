@@ -247,7 +247,7 @@ jobs:
            */
           object Arsc {
               fun patch(data: ByteArray, oldPkg: String, newPkg: String, log: (String) -> Unit): Boolean {
-                  if (data.size < 12 || Bin.u16(data, 0) != 0x0001) {
+                  if (data.size < 12 || Bin.u16(data, 0) != 0x0002) {
                       log("arsc: неожиданный формат")
                       return false
                   }
