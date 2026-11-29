@@ -241,7 +241,10 @@ jobs:
           cat > app/src/main/java/dev/mylauncher/Arsc.kt <<'EOF_3'
           package dev.mylauncher
 
-          /** Меняет имя пакета в resources.arsc (поле фиксированной длины, на месте). */
+          /**
+           * Меняет имя пакета приложения (id 0x7f) в resources.arsc.
+           * Поле имени имеет фиксированный размер (128 символов), поэтому длина нового имени не важна.
+           */
           object Arsc {
               fun patch(data: ByteArray, oldPkg: String, newPkg: String, log: (String) -> Unit): Boolean {
                   if (data.size < 12 || Bin.u16(data, 0) != 0x0001) {
@@ -255,6 +258,7 @@ jobs:
                       val size = Bin.u32(data, off + 4)
                       if (size <= 0) break
                       if (type == 0x0200) {
+                          val id = Bin.u32(data, off + 8)
                           val nameOff = off + 12
                           val sb = StringBuilder()
                           for (i in 0 until 128) {
@@ -262,10 +266,12 @@ jobs:
                               if (c == 0) break
                               sb.append(c.toChar())
                           }
-                          log("arsc: пакет \"" + sb + "\"")
-                          if (sb.toString() == oldPkg) {
+                          log("arsc: пакет id=0x" + Integer.toHexString(id) + " имя=\"" + sb + "\"")
+                          if (id == 0x7f || sb.toString() == oldPkg) {
+                              for (i in 0 until 256) data[nameOff + i] = 0
                               val nb = newPkg.toByteArray(Charsets.UTF_16LE)
                               System.arraycopy(nb, 0, data, nameOff, nb.size)
+                              log("arsc: имя заменено на " + newPkg)
                               done = true
                           }
                       }
