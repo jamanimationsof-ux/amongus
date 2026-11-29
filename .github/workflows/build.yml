@@ -64,6 +64,10 @@ jobs:
 
           dependencies {
               implementation("com.android.tools.build:apksig:8.5.2")
+              // compileOnly: классы нужны только для компиляции хука.
+              // В APK лаунчера они не попадают, чтобы не плодить второй, несовместимый
+              // набор классов Google рядом с тем, что уже есть внутри игры.
+              compileOnly("com.google.android.gms:play-services-auth:21.2.0")
           }
           EOF_0
           mkdir -p $(dirname app/src/main/AndroidManifest.xml)
@@ -1109,12 +1113,22 @@ jobs:
           import android.os.Bundle;
           import android.util.Log;
 
+          import com.google.android.gms.auth.api.signin.GoogleSignIn;
+          import com.google.android.gms.auth.api.signin.GoogleSignInAccount;
+          import com.google.android.gms.auth.api.signin.GoogleSignInClient;
+          import com.google.android.gms.auth.api.signin.GoogleSignInOptions;
+          import com.google.android.gms.common.api.ApiException;
+          import com.google.android.gms.tasks.OnCompleteListener;
+          import com.google.android.gms.tasks.Task;
+
           /**
            * Этот класс загружается ВНУТРИ игры (из APK лаунчера) и шлёт отчёты в лог лаунчера.
+           * Диагностика Google Sign-In: мы ничего не подменяем и не обходим, только спрашиваем
+           * у официального GoogleSignIn-SDK его собственное состояние и код ошибки, если он есть.
            */
           public final class GameHook {
               private static Application app;
-              private static volatile boolean signInHubSeen = false;
+              private static volatile boolean pendingCheck = false;
 
               public static void init(Application application) {
                   app = application;
@@ -1137,48 +1151,71 @@ jobs:
                           send("activity created: " + a.getClass().getName());
                       }
                       public void onActivityStarted(Activity a) { }
-                      public void onActivityResumed(Activity a) {
+
+                      public void onActivityResumed(final Activity a) {
                           send("activity resumed: " + a.getClass().getName());
+                          if (pendingCheck) {
+                              pendingCheck = false;
+                              // Даём игре долю секунды обработать результат входа первой.
+                              a.getWindow().getDecorView().postDelayed(new Runnable() {
+                                  public void run() { checkGoogleSignIn(a); }
+                              }, 700);
+                          }
                       }
+
                       public void onActivityPaused(Activity a) { }
                       public void onActivityStopped(Activity a) { }
                       public void onActivitySaveInstanceState(Activity a, Bundle b) { }
+
                       public void onActivityDestroyed(Activity a) {
                           String name = a.getClass().getName();
                           send("activity destroyed: " + name);
                           if (name.contains("SignInHubActivity") || name.contains("GoogleSignIn")) {
-                              signInHubSeen = true;
-                              // Даём системе долю секунды дописать свои строки, затем снимаем журнал.
-                              new Thread(new Runnable() {
-                                  public void run() {
-                                      try { Thread.sleep(500); } catch (InterruptedException ignored) { }
-                                      dumpRecentLog("после закрытия окна выбора Google-аккаунта");
-                                  }
-                              }).start();
+                              pendingCheck = true;
                           }
                       }
                   });
               }
 
-              /** Снимает последние строки системного журнала ЭТОГО процесса и шлёт их в лог лаунчера целиком. */
-              private static void dumpRecentLog(String reason) {
-                  send("== LOGDUMP (" + reason + ") ==");
+              /** Спрашивает у официального GoogleSignIn-SDK его текущее состояние и, если есть, код ошибки. */
+              private static void checkGoogleSignIn(Activity activity) {
+                  send("== GOOGLE SIGN-IN CHECK ==");
                   try {
-                      Process p = Runtime.getRuntime().exec(
-                          new String[]{"logcat", "-d", "-t", "400", "-v", "brief", "--pid=" + android.os.Process.myPid()});
-                      java.io.BufferedReader r = new java.io.BufferedReader(
-                          new java.io.InputStreamReader(p.getInputStream()));
-                      String line;
-                      int count = 0;
-                      while ((line = r.readLine()) != null && count < 400) {
-                          // Пропускаем совсем неинформативный шум от самого Unity-рендера.
-                          if (line.contains("Unity   : PlayerCon") || line.contains("Unity   : Shader")) continue;
-                          send("LOG| " + line);
-                          count++;
+                      GoogleSignInAccount last = GoogleSignIn.getLastSignedInAccount(activity);
+                      if (last != null) {
+                          send("getLastSignedInAccount: ЕСТЬ аккаунт, email=" + last.getEmail() + ", id=" + last.getId());
+                      } else {
+                          send("getLastSignedInAccount: null (вход не завершён)");
                       }
-                      send("== LOGDUMP END (" + count + " строк) ==");
                   } catch (Throwable e) {
-                      send("dumpRecentLog failed: " + e);
+                      send("getLastSignedInAccount упал: " + e);
+                  }
+
+                  try {
+                      GoogleSignInOptions opts = new GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN).build();
+                      GoogleSignInClient client = GoogleSignIn.getClient(activity, opts);
+                      client.silentSignIn().addOnCompleteListener(new OnCompleteListener<GoogleSignInAccount>() {
+                          @Override
+                          public void onComplete(Task<GoogleSignInAccount> task) {
+                              if (task.isSuccessful()) {
+                                  GoogleSignInAccount acc = task.getResult();
+                                  send("silentSignIn: УСПЕХ, email=" + (acc != null ? acc.getEmail() : "null"));
+                              } else {
+                                  Exception e = task.getException();
+                                  if (e instanceof ApiException) {
+                                      int code = ((ApiException) e).getStatusCode();
+                                      send("silentSignIn: ОШИБКА statusCode=" + code
+                                          + " (" + com.google.android.gms.common.api.CommonStatusCodes.getStatusCodeString(code) + ")");
+                                  } else {
+                                      send("silentSignIn: ошибка без кода: " + e);
+                                  }
+                              }
+                              send("== GOOGLE SIGN-IN CHECK END ==");
+                          }
+                      });
+                  } catch (Throwable e) {
+                      send("silentSignIn вызов упал: " + e);
+                      send("== GOOGLE SIGN-IN CHECK END ==");
                   }
               }
 
