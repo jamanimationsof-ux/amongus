@@ -1240,7 +1240,7 @@ jobs:
           mkdir -p $(dirname gradle.properties)
           cat > gradle.properties <<'EOF_18'
           org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
-          android.useAndroidX=false
+          android.useAndroidX=true
           kotlin.code.style=official
           EOF_18
           mkdir -p $(dirname native/proxy.c)
