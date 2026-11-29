@@ -19,40 +19,8 @@ jobs:
 
       - name: Create project files
         run: |
-          mkdir -p $(dirname settings.gradle.kts)
-          cat > settings.gradle.kts <<'EOF_0'
-          pluginManagement {
-              repositories {
-                  google()
-                  mavenCentral()
-                  gradlePluginPortal()
-              }
-          }
-          dependencyResolutionManagement {
-              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-              repositories {
-                  google()
-                  mavenCentral()
-              }
-          }
-          rootProject.name = "MyLauncher"
-          include(":app")
-          EOF_0
-          mkdir -p $(dirname build.gradle.kts)
-          cat > build.gradle.kts <<'EOF_1'
-          plugins {
-              id("com.android.application") version "8.5.2" apply false
-              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
-          }
-          EOF_1
-          mkdir -p $(dirname gradle.properties)
-          cat > gradle.properties <<'EOF_2'
-          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
-          android.useAndroidX=false
-          kotlin.code.style=official
-          EOF_2
           mkdir -p $(dirname app/build.gradle.kts)
-          cat > app/build.gradle.kts <<'EOF_3'
+          cat > app/build.gradle.kts <<'EOF_0'
           plugins {
               id("com.android.application")
               id("org.jetbrains.kotlin.android")
@@ -78,9 +46,9 @@ jobs:
                   jvmTarget = "17"
               }
           }
-          EOF_3
+          EOF_0
           mkdir -p $(dirname app/src/main/AndroidManifest.xml)
-          cat > app/src/main/AndroidManifest.xml <<'EOF_4'
+          cat > app/src/main/AndroidManifest.xml <<'EOF_1'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
@@ -105,9 +73,160 @@ jobs:
                   <activity android:name=".LogActivity" />
               </application>
           </manifest>
-          EOF_4
+          EOF_1
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/Diagnostics.kt)
+          cat > app/src/main/java/dev/mylauncher/Diagnostics.kt <<'EOF_2'
+          package dev.mylauncher
+
+          import android.content.Context
+          import android.os.Build
+          import java.io.File
+          import java.util.zip.ZipFile
+
+          object Diagnostics {
+
+              @Suppress("DEPRECATION")
+              fun run(ctx: Context, store: ModStore) {
+                  Logger.log("== DIAGNOSTICS ==")
+                  Logger.log("Device: " + Build.MANUFACTURER + " " + Build.MODEL)
+                  Logger.log("Android " + Build.VERSION.RELEASE + " (SDK " + Build.VERSION.SDK_INT + ")")
+                  Logger.log("ABIs: " + Build.SUPPORTED_ABIS.joinToString())
+
+                  val pm = ctx.packageManager
+                  val pkg = MainActivity.AMONG_US
+                  try {
+                      val pi = pm.getPackageInfo(pkg, 0)
+                      val code = if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode else pi.versionCode.toLong()
+                      Logger.log("Among Us: " + pi.versionName + " (code " + code + ")")
+
+                      val installer = try {
+                          if (Build.VERSION.SDK_INT >= 30) pm.getInstallSourceInfo(pkg).installingPackageName
+                          else pm.getInstallerPackageName(pkg)
+                      } catch (e: Exception) {
+                          "error: " + e
+                      }
+                      Logger.log("Installer: " + installer)
+
+                      val ai = pi.applicationInfo ?: return
+                      Logger.log("Base APK: " + ai.sourceDir)
+                      val splits = ai.splitSourceDirs
+                      Logger.log("Splits: " + (splits?.size ?: 0))
+                      Logger.log("Native lib dir: " + ai.nativeLibraryDir)
+
+                      logApk(ai.sourceDir)
+                      splits?.forEach { logApk(it) }
+                  } catch (e: Exception) {
+                      Logger.log("Among Us not readable: " + e)
+                  }
+
+                  Logger.log("-- Mods --")
+                  for (m in store.list()) {
+                      logZip(store.path(m.name), m.name)
+                  }
+                  Logger.log("== END ==")
+              }
+
+              private fun logApk(path: String) {
+                  val f = File(path)
+                  Logger.log("APK " + f.name + " " + f.length() / 1024 + " KB")
+                  try {
+                      ZipFile(f).use { z ->
+                          var total = 0
+                          for (e in z.entries()) {
+                              total++
+                              val n = e.name
+                              if (n.endsWith(".so") || n.contains("global-metadata")) {
+                                  Logger.log("   " + n + " " + e.size / 1024 + " KB")
+                              }
+                          }
+                          Logger.log("   entries: " + total)
+                      }
+                  } catch (e: Exception) {
+                      Logger.log("   cannot read: " + e)
+                  }
+              }
+
+              private fun logZip(f: File, name: String) {
+                  try {
+                      ZipFile(f).use { z ->
+                          val names = z.entries().toList().map { it.name }
+                          Logger.log(name + ": " + names.size + " entries")
+                          names.take(40).forEach { Logger.log("   " + it) }
+                          if (names.size > 40) Logger.log("   ...")
+                      }
+                  } catch (e: Exception) {
+                      Logger.log(name + ": not a zip (" + e.javaClass.simpleName + ")")
+                  }
+              }
+          }
+          EOF_2
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/LogActivity.kt)
+          cat > app/src/main/java/dev/mylauncher/LogActivity.kt <<'EOF_3'
+          package dev.mylauncher
+
+          import android.app.Activity
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.content.Context
+          import android.graphics.Color
+          import android.os.Bundle
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class LogActivity : Activity() {
+
+              private lateinit var logView: TextView
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  Logger.init(this)
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(Color.parseColor("#121212"))
+                      setPadding(dp(12), dp(24), dp(12), dp(12))
+                  }
+
+                  val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  bar.addView(Button(this).apply {
+                      text = "Копировать"
+                      setOnClickListener {
+                          val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                          cm.setPrimaryClip(ClipData.newPlainText("log", Logger.read()))
+                          Toast.makeText(this@LogActivity, "Скопировано", Toast.LENGTH_SHORT).show()
+                      }
+                  }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  bar.addView(Button(this).apply {
+                      text = "Очистить"
+                      setOnClickListener {
+                          Logger.clear()
+                          logView.text = ""
+                      }
+                  }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  root.addView(bar)
+
+                  logView = TextView(this).apply {
+                      setTextColor(Color.parseColor("#B0FFB0"))
+                      textSize = 12f
+                      setTextIsSelectable(true)
+                      text = Logger.read()
+                  }
+                  val scroll = ScrollView(this)
+                  scroll.addView(logView)
+                  root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+                  setContentView(root)
+              }
+          }
+          EOF_3
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/Logger.kt)
-          cat > app/src/main/java/dev/mylauncher/Logger.kt <<'EOF_5'
+          cat > app/src/main/java/dev/mylauncher/Logger.kt <<'EOF_4'
           package dev.mylauncher
 
           import android.content.Context
@@ -154,65 +273,9 @@ jobs:
                   }
               }
           }
-          EOF_5
-          mkdir -p $(dirname app/src/main/java/dev/mylauncher/ModStore.kt)
-          cat > app/src/main/java/dev/mylauncher/ModStore.kt <<'EOF_6'
-          package dev.mylauncher
-
-          import android.content.Context
-          import android.net.Uri
-          import android.provider.OpenableColumns
-          import java.io.File
-
-          data class Mod(val name: String, val sizeKb: Long, val enabled: Boolean)
-
-          class ModStore(private val ctx: Context) {
-              private val dir = File(ctx.filesDir, "mods").apply { mkdirs() }
-              private val prefs = ctx.getSharedPreferences("mods", Context.MODE_PRIVATE)
-
-              private fun disabledSet(): MutableSet<String> =
-                  HashSet(prefs.getStringSet("disabled", emptySet()) ?: emptySet())
-
-              fun list(): List<Mod> {
-                  val off = disabledSet()
-                  return dir.listFiles()
-                      ?.filter { it.isFile }
-                      ?.sortedBy { it.name.lowercase() }
-                      ?.map { Mod(it.name, it.length() / 1024, it.name !in off) }
-                      ?: emptyList()
-              }
-
-              fun import(uri: Uri): String {
-                  val raw = ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                      ?.use { if (it.moveToFirst()) it.getString(0) else null }
-                      ?: "mod_" + System.currentTimeMillis()
-                  val name = raw.replace(Regex("[^A-Za-z0-9._ -]"), "_")
-                  val target = File(dir, name)
-                  ctx.contentResolver.openInputStream(uri)?.use { input ->
-                      target.outputStream().use { output -> input.copyTo(output) }
-                  } ?: throw IllegalStateException("Cannot open file")
-                  Logger.log("Mod imported: $name (" + target.length() / 1024 + " KB)")
-                  return name
-              }
-
-              fun setEnabled(name: String, enabled: Boolean) {
-                  val set = disabledSet()
-                  if (enabled) set.remove(name) else set.add(name)
-                  prefs.edit().putStringSet("disabled", set).apply()
-                  Logger.log("Mod " + name + (if (enabled) " enabled" else " disabled"))
-              }
-
-              fun delete(name: String) {
-                  File(dir, name).delete()
-                  val set = disabledSet()
-                  set.remove(name)
-                  prefs.edit().putStringSet("disabled", set).apply()
-                  Logger.log("Mod deleted: $name")
-              }
-          }
-          EOF_6
+          EOF_4
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/MainActivity.kt)
-          cat > app/src/main/java/dev/mylauncher/MainActivity.kt <<'EOF_7'
+          cat > app/src/main/java/dev/mylauncher/MainActivity.kt <<'EOF_5'
           package dev.mylauncher
 
           import android.app.Activity
@@ -266,6 +329,12 @@ jobs:
 
                   root.addView(button("Запустить Among Us") { launchGame() })
                   root.addView(button("Добавить мод (файл)") { pickMod() })
+                  root.addView(button("Диагностика") {
+                      Thread {
+                          Diagnostics.run(this, store)
+                          runOnUiThread { Toast.makeText(this, "Готово, смотри лог", Toast.LENGTH_SHORT).show() }
+                      }.start()
+                  })
 
                   root.addView(text("Моды", 18f).apply { setPadding(0, dp(16), 0, dp(4)) })
                   modsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -362,72 +431,97 @@ jobs:
                   }.start()
               }
           }
-          EOF_7
-          mkdir -p $(dirname app/src/main/java/dev/mylauncher/LogActivity.kt)
-          cat > app/src/main/java/dev/mylauncher/LogActivity.kt <<'EOF_8'
+          EOF_5
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/ModStore.kt)
+          cat > app/src/main/java/dev/mylauncher/ModStore.kt <<'EOF_6'
           package dev.mylauncher
 
-          import android.app.Activity
-          import android.content.ClipData
-          import android.content.ClipboardManager
           import android.content.Context
-          import android.graphics.Color
-          import android.os.Bundle
-          import android.view.ViewGroup
-          import android.widget.Button
-          import android.widget.LinearLayout
-          import android.widget.ScrollView
-          import android.widget.TextView
-          import android.widget.Toast
+          import android.net.Uri
+          import android.provider.OpenableColumns
+          import java.io.File
 
-          class LogActivity : Activity() {
+          data class Mod(val name: String, val sizeKb: Long, val enabled: Boolean)
 
-              private lateinit var logView: TextView
+          class ModStore(private val ctx: Context) {
+              private val dir = File(ctx.filesDir, "mods").apply { mkdirs() }
+              private val prefs = ctx.getSharedPreferences("mods", Context.MODE_PRIVATE)
 
-              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+              private fun disabledSet(): MutableSet<String> =
+                  HashSet(prefs.getStringSet("disabled", emptySet()) ?: emptySet())
 
-              override fun onCreate(savedInstanceState: Bundle?) {
-                  super.onCreate(savedInstanceState)
-                  Logger.init(this)
+              fun path(name: String): File = File(dir, name)
 
-                  val root = LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL
-                      setBackgroundColor(Color.parseColor("#121212"))
-                      setPadding(dp(12), dp(24), dp(12), dp(12))
-                  }
+              fun list(): List<Mod> {
+                  val off = disabledSet()
+                  return dir.listFiles()
+                      ?.filter { it.isFile }
+                      ?.sortedBy { it.name.lowercase() }
+                      ?.map { Mod(it.name, it.length() / 1024, it.name !in off) }
+                      ?: emptyList()
+              }
 
-                  val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                  bar.addView(Button(this).apply {
-                      text = "Копировать"
-                      setOnClickListener {
-                          val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                          cm.setPrimaryClip(ClipData.newPlainText("log", Logger.read()))
-                          Toast.makeText(this@LogActivity, "Скопировано", Toast.LENGTH_SHORT).show()
-                      }
-                  }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                  bar.addView(Button(this).apply {
-                      text = "Очистить"
-                      setOnClickListener {
-                          Logger.clear()
-                          logView.text = ""
-                      }
-                  }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                  root.addView(bar)
+              fun import(uri: Uri): String {
+                  val raw = ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                      ?.use { if (it.moveToFirst()) it.getString(0) else null }
+                      ?: "mod_" + System.currentTimeMillis()
+                  val name = raw.replace(Regex("[^A-Za-z0-9._ -]"), "_")
+                  val target = File(dir, name)
+                  ctx.contentResolver.openInputStream(uri)?.use { input ->
+                      target.outputStream().use { output -> input.copyTo(output) }
+                  } ?: throw IllegalStateException("Cannot open file")
+                  Logger.log("Mod imported: $name (" + target.length() / 1024 + " KB)")
+                  return name
+              }
 
-                  logView = TextView(this).apply {
-                      setTextColor(Color.parseColor("#B0FFB0"))
-                      textSize = 12f
-                      setTextIsSelectable(true)
-                      text = Logger.read()
-                  }
-                  val scroll = ScrollView(this)
-                  scroll.addView(logView)
-                  root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+              fun setEnabled(name: String, enabled: Boolean) {
+                  val set = disabledSet()
+                  if (enabled) set.remove(name) else set.add(name)
+                  prefs.edit().putStringSet("disabled", set).apply()
+                  Logger.log("Mod " + name + (if (enabled) " enabled" else " disabled"))
+              }
 
-                  setContentView(root)
+              fun delete(name: String) {
+                  File(dir, name).delete()
+                  val set = disabledSet()
+                  set.remove(name)
+                  prefs.edit().putStringSet("disabled", set).apply()
+                  Logger.log("Mod deleted: $name")
               }
           }
+          EOF_6
+          mkdir -p $(dirname build.gradle.kts)
+          cat > build.gradle.kts <<'EOF_7'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_7
+          mkdir -p $(dirname gradle.properties)
+          cat > gradle.properties <<'EOF_8'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          android.useAndroidX=false
+          kotlin.code.style=official
           EOF_8
+          mkdir -p $(dirname settings.gradle.kts)
+          cat > settings.gradle.kts <<'EOF_9'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "MyLauncher"
+          include(":app")
+          EOF_9
 
       - name: Build
         run: gradle assembleDebug --no-daemon --stacktrace
