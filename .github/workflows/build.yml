@@ -625,8 +625,177 @@ jobs:
               }
           }
           EOF_7
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/Il2CppProbe.kt)
+          cat > app/src/main/java/dev/mylauncher/Il2CppProbe.kt <<'EOF_8'
+          package dev.mylauncher
+
+          import android.content.Context
+          import java.io.File
+          import java.io.RandomAccessFile
+          import java.util.zip.ZipFile
+
+          /**
+           * Проверяет, экспортирует ли libil2cpp.so установленной игры стандартный Си-API il2cpp_*.
+           * Если да, наш загрузчик модов сможет искать классы/поля игры по имени в рантайме,
+           * не разбирая вручную формат global-metadata.dat.
+           */
+          object Il2CppProbe {
+
+              private fun u16(f: RandomAccessFile, off: Long): Int {
+                  f.seek(off)
+                  val b = ByteArray(2)
+                  f.readFully(b)
+                  return (b[0].toInt() and 0xFF) or ((b[1].toInt() and 0xFF) shl 8)
+              }
+
+              private fun u32(f: RandomAccessFile, off: Long): Long {
+                  f.seek(off)
+                  val b = ByteArray(4)
+                  f.readFully(b)
+                  return (b[0].toLong() and 0xFF) or ((b[1].toLong() and 0xFF) shl 8) or
+                      ((b[2].toLong() and 0xFF) shl 16) or ((b[3].toLong() and 0xFF) shl 24)
+              }
+
+              private fun u64(f: RandomAccessFile, off: Long): Long {
+                  f.seek(off)
+                  val b = ByteArray(8)
+                  f.readFully(b)
+                  var v = 0L
+                  for (i in 7 downTo 0) v = (v shl 8) or (b[i].toLong() and 0xFF)
+                  return v
+              }
+
+              private fun cstr(f: RandomAccessFile, off: Long, maxLen: Int = 256): String {
+                  f.seek(off)
+                  val buf = ByteArray(maxLen)
+                  val n = f.read(buf)
+                  var end = 0
+                  while (end < n && buf[end].toInt() != 0) end++
+                  return String(buf, 0, end, Charsets.US_ASCII)
+              }
+
+              fun run(ctx: Context, progress: (String) -> Unit) {
+                  fun say(s: String) {
+                      Logger.log(s)
+                      progress(s)
+                  }
+
+                  say("== IL2CPP PROBE ==")
+                  val ai = try {
+                      ctx.packageManager.getApplicationInfo(Clone.OLD_PKG, 0)
+                  } catch (e: Exception) {
+                      say("Among Us не найдена: $e")
+                      return
+                  }
+                  val splitPath = ai.splitSourceDirs?.firstOrNull { it.contains("arm64") }
+                  if (splitPath == null) {
+                      say("Не найден APK с arm64-библиотеками")
+                      return
+                  }
+
+                  val tmp = File(ctx.filesDir, "probe_libil2cpp.so")
+                  try {
+                      say("Извлекаю libil2cpp.so из " + File(splitPath).name + "...")
+                      ZipFile(File(splitPath)).use { zip ->
+                          val entry = zip.getEntry("lib/arm64-v8a/libil2cpp.so")
+                              ?: run { say("libil2cpp.so не найден внутри APK"); return }
+                          tmp.outputStream().use { out ->
+                              zip.getInputStream(entry).use { it.copyTo(out, 1 shl 16) }
+                          }
+                      }
+                      say("Извлечено, размер " + tmp.length() / 1024 / 1024 + " МБ. Разбираю заголовок ELF...")
+
+                      RandomAccessFile(tmp, "r").use { f ->
+                          val magic = ByteArray(4)
+                          f.seek(0)
+                          f.readFully(magic)
+                          if (magic[0].toInt() != 0x7F || magic[1].toInt().toChar() != 'E') {
+                              say("Это не ELF-файл")
+                              return
+                          }
+                          val is64 = f.run { seek(4); read() } == 2
+                          if (!is64) {
+                              say("Файл не 64-битный, разбор не поддержан")
+                              return
+                          }
+                          val shoff = u64(f, 40)
+                          val shentsize = u16(f, 58)
+                          val shnum = u16(f, 60)
+                          val shstrndx = u16(f, 62)
+                          say("Секций: $shnum")
+
+                          // Адрес строковой таблицы имён секций
+                          val shstrOff = u64(f, shoff + shstrndx * shentsize + 24)
+
+                          var dynsymOff = -1L; var dynsymSize = -1L; var dynsymLink = -1
+                          for (i in 0 until shnum) {
+                              val base = shoff + i.toLong() * shentsize
+                              val nameOff = u32(f, base)
+                              val name = cstr(f, shstrOff + nameOff, 64)
+                              val type = u32(f, base + 4)
+                              if (name == ".dynsym" && type == 11L) {
+                                  dynsymOff = u64(f, base + 24)
+                                  dynsymSize = u64(f, base + 32)
+                                  dynsymLink = u32(f, base + 40).toInt()
+                              }
+                          }
+                          if (dynsymOff < 0) {
+                              say("Секция .dynsym не найдена: функции не экспортируются динамически")
+                              return
+                          }
+                          val dynstrBase = shoff + dynsymLink.toLong() * shentsize
+                          val dynstrOff = u64(f, dynstrBase + 24)
+
+                          val entrySize = 24L
+                          val count = dynsymSize / entrySize
+                          say("Символов в .dynsym: $count. Ищу функции il2cpp_*...")
+
+                          var il2cppCount = 0
+                          val keyFuncs = linkedSetOf(
+                              "il2cpp_domain_get", "il2cpp_domain_get_assemblies", "il2cpp_assembly_get_image",
+                              "il2cpp_image_get_class_count", "il2cpp_image_get_class", "il2cpp_class_get_name",
+                              "il2cpp_class_from_name", "il2cpp_class_get_field_from_name", "il2cpp_field_get_offset",
+                              "il2cpp_field_get_name", "il2cpp_class_get_fields", "il2cpp_class_get_methods",
+                              "il2cpp_method_get_name", "il2cpp_runtime_invoke", "il2cpp_thread_attach",
+                              "il2cpp_object_new", "il2cpp_class_get_method_from_name"
+                          )
+                          val found = HashSet<String>()
+
+                          for (i in 0 until count) {
+                              val entryOff = dynsymOff + i * entrySize
+                              val nameIdx = u32(f, entryOff)
+                              if (nameIdx == 0L) continue
+                              val name = cstr(f, dynstrOff + nameIdx, 128)
+                              if (name.startsWith("il2cpp_")) {
+                                  il2cppCount++
+                                  if (name in keyFuncs) found.add(name)
+                              }
+                          }
+
+                          say("Всего экспортировано символов il2cpp_*: $il2cppCount")
+                          say("Из ключевых найдено: " + found.size + " / " + keyFuncs.size)
+                          for (k in keyFuncs) {
+                              say("  " + (if (k in found) "[есть] " else "[нет]  ") + k)
+                          }
+                          if (il2cppCount > 0 && found.size >= keyFuncs.size - 2) {
+                              say("ВЫВОД: API доступен, можно строить загрузчик модов через il2cpp_* функции")
+                          } else if (il2cppCount > 0) {
+                              say("ВЫВОД: часть API есть, но не все нужные функции. Нужно смотреть подробнее")
+                          } else {
+                              say("ВЫВОД: динамических il2cpp_* символов нет, нужен другой подход")
+                          }
+                      }
+                  } catch (e: Exception) {
+                      say("Ошибка: " + e)
+                  } finally {
+                      tmp.delete()
+                      say("== IL2CPP PROBE END ==")
+                  }
+              }
+          }
+          EOF_8
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/InstallReceiver.kt)
-          cat > app/src/main/java/dev/mylauncher/InstallReceiver.kt <<'EOF_8'
+          cat > app/src/main/java/dev/mylauncher/InstallReceiver.kt <<'EOF_9'
           package dev.mylauncher
 
           import android.content.BroadcastReceiver
@@ -654,9 +823,9 @@ jobs:
                   }
               }
           }
-          EOF_8
+          EOF_9
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/Keys.kt)
-          cat > app/src/main/java/dev/mylauncher/Keys.kt <<'EOF_9'
+          cat > app/src/main/java/dev/mylauncher/Keys.kt <<'EOF_10'
           package dev.mylauncher
 
           // Ключ подписи для копии игры (генерируется один раз, только для этого проекта).
@@ -664,9 +833,9 @@ jobs:
               const val PRIVATE_PKCS8 = "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCRfG/Gc0y6MS123U925zSZqgRnunjE2IghVQbhPAOIjE7H+eIhiElu5SryOtFtySeeOQe/j42g9T8IcdOEtVioylmHJu2tTEWfx0cqPCeArXXBZrFEDf8kj/KbcivnuNSAYkpcNBN/xXW2cqlxp/dCR+B8Gwhjr718FaGYaaZ85XbGUCPs5RNZaq1y8L5MJEMmKmveTfuoF3PWtS+dEQs2l+GBMVrh89nDPx/4afj3E182gGXVHD3Jj+bFUqYTZ6zmRAyX6IAyhv9v2rq5f0S4neGEW/9uOzo6iLtyXOH82qTVZEpe2LAlrjDAalTDkQGICT6yFtJv85RN/Zf7XjoZAgMBAAECggEABMg7aTO+UbHls3dRRHCBRjE4/EZzORgSbXMzr3oRdjyBS9vpPb6AdACltPR9R2eg72VsFEdiosNz0OR1g/JtNP1u58ritv/IwBiOBcqYQhoM+aKwubK7y+kV91uq4jf2UoCWUQDaEc14cdsM3qktimjZJD1688IvbzzwNxWt88yPR3fgYkJeHtkL0Wi82mdGTPV0oI8tGvWqPk6LjflR0CwqtgvL175PrjXhdzJiMeJCC+fgLswLu3actNxBEZETs/GEY8zTGyEuomy7jDZf5kYE22f8mPY4iy8elQhGTGhEISlm6+udDsx/k4xl79epbp4rMBm9HJhJstDNI4iyKQKBgQDH3++e4txRbBRa1MTLW/dId6rV6e+wrCfpWQX+AidZALAYvC6jCZ2Of54ah+8MqU4pVuS4Nj9UMDQwIRP5zpd38Xo824y6yefksujWpU+DQGof+f1Y61lHTob9TM2qvMPkSmRNkyTMKPxVrWrn4K60q80s09TevWKesTq6LJxXfQKBgQC6VsCxd9FrWIifNqh+JbJOj6nqWAt8jGRmv/gxaob8KXbAE+IpXQ0QyztEe0lqONoo0wvOpSjarxcFxfCSVS2zDFNpDpfymyb/NvJaQpfTl26XFzfq7MmuGejMPqsCgfNkzzvnwdof6q8uBnanhUeeUtsUX8xqAJyNuDzs/vLHzQKBgFlmFyZo8ARXJC+QVUlkJBG8vKObVAMgrWVY1S5Mxk6v2RPnL7Dqvxcai5vwSwLNw1EINZsTYHYGbYFNekLUnbkfP/5ycNqnLlqDj1Nac1sQd6c/yIp6Ed+sBwLK1H7WmYPFpmFwPBg5CMxFmbiHLX1QDqBLSz4pVTAHs23MQE19AoGBAKe7ia72TROU2T6AJAGRi0S+e1QQNx7A/WukaBSLcMCxzkwuWcmkEivI1Sva0oYEcRSIjTtRXkoji9TNjbUbaYyfjsGluk9PLDZVzqhDA4oa6RimdNZKmWzXs7+Otb8HHQHkrWb8D43lYhVLCinXhlVU/hID/ex5anMDogwvnnkNAoGBAJWDQL+Au+BA+aTtU9/+Dd7DcSi1E41X90ENxZKJFrHBo2eOnUEY469DdM8+ZugvxDjYi5ucuhVE+0uD0BqGcJOSdscUNZJqIJ8yZrKTmyI2nH3uJuLUKiV42iTnEsFNhfv4bk7oC471elDgIQBT78wTCOOZqL32JosBnBRz/UwI"
               const val CERT_X509 = "MIIDQzCCAiugAwIBAgIUJtl3xEfHRTyz5ohrxe92wDcNOaswDQYJKoZIhvcNAQELBQAwMDEZMBcGA1UEAwwQTXlMYXVuY2hlciBDbG9uZTETMBEGA1UECgwKTXlMYXVuY2hlcjAgFw0yNjExMjkxMTEyMzlaGA8yMDc2MTExNjExMTIzOVowMDEZMBcGA1UEAwwQTXlMYXVuY2hlciBDbG9uZTETMBEGA1UECgwKTXlMYXVuY2hlcjCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAJF8b8ZzTLoxLXbdT3bnNJmqBGe6eMTYiCFVBuE8A4iMTsf54iGISW7lKvI60W3JJ545B7+PjaD1Pwhx04S1WKjKWYcm7a1MRZ/HRyo8J4CtdcFmsUQN/ySP8ptyK+e41IBiSlw0E3/FdbZyqXGn90JH4HwbCGOvvXwVoZhppnzldsZQI+zlE1lqrXLwvkwkQyYqa95N+6gXc9a1L50RCzaX4YExWuHz2cM/H/hp+PcTXzaAZdUcPcmP5sVSphNnrOZEDJfogDKG/2/aurl/RLid4YRb/247OjqIu3Jc4fzapNVkSl7YsCWuMMBqVMORAYgJPrIW0m/zlE39l/teOhkCAwEAAaNTMFEwHQYDVR0OBBYEFALRj2To1hk85BR920v557tsF8RZMB8GA1UdIwQYMBaAFALRj2To1hk85BR920v557tsF8RZMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEBAAA4mihVm18OMlZfAHccIv6aQ3CjMwf4DeRCov7jkEaW7ikH40wS6RmEDXM2xfLZ9zjp9bTzzrEVrLWnKTr/E7grOcNxFz3x9xbMJJpexdeR0lBvzO4YxTxyFRlVoPdu1ddcPjfjgnEGDicVigSRRkZN6+gXlfRJL1PQ/oCXJkwTZrOTbLcdc84j02xqW9rVJhG9BSv/JZxLJrA44JIVRMHUciSLFkXqWzmtNKiUfi4dfPTE1nNW8i1rMbVXjPjKUHYhxQ5EQe6BnVMJO05hVrTsi7eevdPC0GJb5IE1u0TfqhEznsGEEC+/eLKWM0zwEUQ50exlce9nnjViUCrVfrw="
           }
-          EOF_9
+          EOF_10
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/LogActivity.kt)
-          cat > app/src/main/java/dev/mylauncher/LogActivity.kt <<'EOF_10'
+          cat > app/src/main/java/dev/mylauncher/LogActivity.kt <<'EOF_11'
           package dev.mylauncher
 
           import android.app.Activity
@@ -729,9 +898,9 @@ jobs:
                   setContentView(root)
               }
           }
-          EOF_10
+          EOF_11
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/LogReceiver.kt)
-          cat > app/src/main/java/dev/mylauncher/LogReceiver.kt <<'EOF_11'
+          cat > app/src/main/java/dev/mylauncher/LogReceiver.kt <<'EOF_12'
           package dev.mylauncher
 
           import android.content.BroadcastReceiver
@@ -746,9 +915,9 @@ jobs:
                   Logger.log("[ИГРА] $msg")
               }
           }
-          EOF_11
+          EOF_12
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/Logger.kt)
-          cat > app/src/main/java/dev/mylauncher/Logger.kt <<'EOF_12'
+          cat > app/src/main/java/dev/mylauncher/Logger.kt <<'EOF_13'
           package dev.mylauncher
 
           import android.content.Context
@@ -795,9 +964,9 @@ jobs:
                   }
               }
           }
-          EOF_12
+          EOF_13
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/MainActivity.kt)
-          cat > app/src/main/java/dev/mylauncher/MainActivity.kt <<'EOF_13'
+          cat > app/src/main/java/dev/mylauncher/MainActivity.kt <<'EOF_14'
           package dev.mylauncher
 
           import android.app.Activity
@@ -856,6 +1025,12 @@ jobs:
 
                   root.addView(button("Запустить Among Us") { launchGame() })
                   root.addView(button("Добавить мод (файл)") { pickMod() })
+                  root.addView(button("Проверить IL2CPP API") {
+                      Thread {
+                          Il2CppProbe.run(this) { }
+                          runOnUiThread { Toast.makeText(this, "Готово, смотри лог", Toast.LENGTH_SHORT).show() }
+                      }.start()
+                  })
                   root.addView(button("Диагностика") {
                       Thread {
                           Diagnostics.run(this, store)
@@ -1012,9 +1187,9 @@ jobs:
                   startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:" + Clone.NEW_PKG)))
               }
           }
-          EOF_13
+          EOF_14
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/ModStore.kt)
-          cat > app/src/main/java/dev/mylauncher/ModStore.kt <<'EOF_14'
+          cat > app/src/main/java/dev/mylauncher/ModStore.kt <<'EOF_15'
           package dev.mylauncher
 
           import android.content.Context
@@ -1070,9 +1245,9 @@ jobs:
                   Logger.log("Mod deleted: $name")
               }
           }
-          EOF_14
+          EOF_15
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/Signer.kt)
-          cat > app/src/main/java/dev/mylauncher/Signer.kt <<'EOF_15'
+          cat > app/src/main/java/dev/mylauncher/Signer.kt <<'EOF_16'
           package dev.mylauncher
 
           import android.util.Base64
@@ -1102,9 +1277,9 @@ jobs:
                       .sign()
               }
           }
-          EOF_15
+          EOF_16
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/hook/GameHook.java)
-          cat > app/src/main/java/dev/mylauncher/hook/GameHook.java <<'EOF_16'
+          cat > app/src/main/java/dev/mylauncher/hook/GameHook.java <<'EOF_17'
           package dev.mylauncher.hook;
 
           import android.app.Activity;
@@ -1229,22 +1404,22 @@ jobs:
                   }
               }
           }
-          EOF_16
+          EOF_17
           mkdir -p $(dirname build.gradle.kts)
-          cat > build.gradle.kts <<'EOF_17'
+          cat > build.gradle.kts <<'EOF_18'
           plugins {
               id("com.android.application") version "8.5.2" apply false
               id("org.jetbrains.kotlin.android") version "1.9.24" apply false
           }
-          EOF_17
+          EOF_18
           mkdir -p $(dirname gradle.properties)
-          cat > gradle.properties <<'EOF_18'
+          cat > gradle.properties <<'EOF_19'
           org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
           android.useAndroidX=true
           kotlin.code.style=official
-          EOF_18
+          EOF_19
           mkdir -p $(dirname native/proxy.c)
-          cat > native/proxy.c <<'EOF_19'
+          cat > native/proxy.c <<'EOF_20'
           #include <jni.h>
           #include <dlfcn.h>
           #include <string.h>
@@ -1369,9 +1544,9 @@ jobs:
               run_hook(vm);
               return version;
           }
-          EOF_19
+          EOF_20
           mkdir -p $(dirname settings.gradle.kts)
-          cat > settings.gradle.kts <<'EOF_20'
+          cat > settings.gradle.kts <<'EOF_21'
           pluginManagement {
               repositories {
                   google()
@@ -1388,7 +1563,7 @@ jobs:
           }
           rootProject.name = "MyLauncher"
           include(":app")
-          EOF_20
+          EOF_21
 
       - name: Build proxy library
         run: |
