@@ -199,7 +199,7 @@ jobs:
                                   }
                                   name == "resources.arsc" -> {
                                       val data = zin.getInputStream(e).use { it.readBytes() }
-                                      val ok = Arsc.patch(data, oldPkg, newPkg)
+                                      val ok = Arsc.patch(data, oldPkg, newPkg, log)
                                       log("resources.arsc: пакет заменён = $ok")
                                       putBytes(zout, counting, name, data, e.method == ZipEntry.STORED)
                                   }
@@ -224,8 +224,11 @@ jobs:
 
           /** Меняет имя пакета в resources.arsc (поле фиксированной длины, на месте). */
           object Arsc {
-              fun patch(data: ByteArray, oldPkg: String, newPkg: String): Boolean {
-                  if (data.size < 12 || Bin.u16(data, 0) != 0x0001) return false
+              fun patch(data: ByteArray, oldPkg: String, newPkg: String, log: (String) -> Unit): Boolean {
+                  if (data.size < 12 || Bin.u16(data, 0) != 0x0001) {
+                      log("arsc: неожиданный формат")
+                      return false
+                  }
                   var off = Bin.u16(data, 2)
                   var done = false
                   while (off + 8 <= data.size) {
@@ -240,6 +243,7 @@ jobs:
                               if (c == 0) break
                               sb.append(c.toChar())
                           }
+                          log("arsc: пакет \"" + sb + "\"")
                           if (sb.toString() == oldPkg) {
                               val nb = newPkg.toByteArray(Charsets.UTF_16LE)
                               System.arraycopy(nb, 0, data, nameOff, nb.size)
@@ -261,6 +265,19 @@ jobs:
            * Новое имя пакета обязано быть той же длины, поэтому размеры в файле не меняются.
            */
           object Axml {
+
+              private fun replaceAuthorities(s: String, oldPkg: String, newPkg: String): String? {
+                  var changed = false
+                  val parts = s.split(";").map {
+                      if (it.startsWith(oldPkg)) {
+                          changed = true
+                          newPkg + it.substring(oldPkg.length)
+                      } else {
+                          it
+                      }
+                  }
+                  return if (changed) parts.joinToString(";") else null
+              }
 
               private fun transform(s: String, oldPkg: String, newPkg: String): String? {
                   if (s == oldPkg) return newPkg
@@ -284,17 +301,19 @@ jobs:
                       log("manifest: нет строкового пула")
                       return 0
                   }
+                  val poolSize = Bin.u32(data, p + 4)
                   val hdr = Bin.u16(data, p + 2)
                   val count = Bin.u32(data, p + 8)
                   val flags = Bin.u32(data, p + 16)
                   val strStart = Bin.u32(data, p + 20)
                   val utf8 = (flags and 0x100) != 0
 
-                  var changed = 0
+                  // 1. Расшифровываем все строки пула
+                  val strings = arrayOfNulls<String>(count)
+                  val starts = IntArray(count)
+                  val lens = IntArray(count)
                   for (i in 0 until count) {
                       var o = p + strStart + Bin.u32(data, p + hdr + i * 4)
-                      val byteLen: Int
-                      val s: String
                       if (utf8) {
                           val l = data[o].toInt() and 0xFF
                           o += if ((l and 0x80) != 0) 2 else 1
@@ -305,8 +324,8 @@ jobs:
                           } else {
                               o += 1
                           }
-                          byteLen = bl
-                          s = String(data, o, bl, Charsets.UTF_8)
+                          lens[i] = bl
+                          strings[i] = String(data, o, bl, Charsets.UTF_8)
                       } else {
                           var l = Bin.u16(data, o)
                           o += 2
@@ -314,13 +333,47 @@ jobs:
                               l = ((l and 0x7FFF) shl 16) or Bin.u16(data, o)
                               o += 2
                           }
-                          byteLen = l * 2
-                          s = String(data, o, byteLen, Charsets.UTF_16LE)
+                          lens[i] = l * 2
+                          strings[i] = String(data, o, l * 2, Charsets.UTF_16LE)
                       }
-                      val n = transform(s, oldPkg, newPkg) ?: continue
+                      starts[i] = o
+                  }
+
+                  // 2. Ищем строки, которые используются как значение атрибута "authorities"
+                  val authorityIdx = HashSet<Int>()
+                  var off = p + poolSize
+                  while (off + 16 <= data.size) {
+                      val type = Bin.u16(data, off)
+                      val size = Bin.u32(data, off + 4)
+                      if (size <= 0) break
+                      if (type == 0x0102) {
+                          val attrStart = Bin.u16(data, off + 24)
+                          val attrSize = Bin.u16(data, off + 26)
+                          val attrCount = Bin.u16(data, off + 28)
+                          val abase = off + 16 + attrStart
+                          for (k in 0 until attrCount) {
+                              val a = abase + k * attrSize
+                              val nameIdx = Bin.u32(data, a + 4)
+                              val raw = Bin.u32(data, a + 8)
+                              if (raw in 0 until count && nameIdx in 0 until count && strings[nameIdx] == "authorities") {
+                                  authorityIdx.add(raw)
+                              }
+                          }
+                      }
+                      off += size
+                  }
+                  log("manifest: authorities найдено " + authorityIdx.size)
+
+                  // 3. Заменяем
+                  var changed = 0
+                  for (i in 0 until count) {
+                      val s = strings[i] ?: continue
+                      val n = (if (i in authorityIdx) replaceAuthorities(s, oldPkg, newPkg) else null)
+                          ?: transform(s, oldPkg, newPkg)
+                          ?: continue
                       val bytes = n.toByteArray(if (utf8) Charsets.UTF_8 else Charsets.UTF_16LE)
-                      if (bytes.size != byteLen) continue
-                      System.arraycopy(bytes, 0, data, o, bytes.size)
+                      if (bytes.size != lens[i]) continue
+                      System.arraycopy(bytes, 0, data, starts[i], bytes.size)
                       changed++
                       log("manifest: $s -> $n")
                   }
