@@ -1118,6 +1118,7 @@ jobs:
               public static void init(Application application) {
                   app = application;
                   send("hook загружен в " + application.getPackageName() + ", pid " + android.os.Process.myPid());
+                  startLogcatWatcher();
 
                   final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
                   Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
@@ -1140,6 +1141,38 @@ jobs:
                       public void onActivitySaveInstanceState(Activity a, Bundle b) { }
                       public void onActivityDestroyed(Activity a) { send("activity destroyed: " + a.getClass().getName()); }
                   });
+              }
+
+              private static void startLogcatWatcher() {
+                  final String[] keywords = {
+                      "signin", "sign-in", "googleauth", "googlesignin", "auth", "playgames",
+                      "developer_error", "status{statuscode", "eos", "oauth"
+                  };
+                  Thread t = new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              Process p = Runtime.getRuntime().exec(
+                                  new String[]{"logcat", "-v", "brief", "--pid=" + android.os.Process.myPid()});
+                              java.io.BufferedReader r = new java.io.BufferedReader(
+                                  new java.io.InputStreamReader(p.getInputStream()));
+                              String line;
+                              while ((line = r.readLine()) != null) {
+                                  String lower = line.toLowerCase();
+                                  for (String k : keywords) {
+                                      if (lower.contains(k)) {
+                                          send("LOGCAT: " + line);
+                                          break;
+                                      }
+                                  }
+                              }
+                          } catch (Throwable e) {
+                              send("logcat watcher failed: " + e);
+                          }
+                      }
+                  }, "mylauncher-logcat");
+                  t.setDaemon(true);
+                  t.start();
               }
 
               public static void send(String msg) {
