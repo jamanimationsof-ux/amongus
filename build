@@ -1,0 +1,438 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Create project files
+        run: |
+          mkdir -p $(dirname settings.gradle.kts)
+          cat > settings.gradle.kts <<'EOF_0'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "MyLauncher"
+          include(":app")
+          EOF_0
+          mkdir -p $(dirname build.gradle.kts)
+          cat > build.gradle.kts <<'EOF_1'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_1
+          mkdir -p $(dirname gradle.properties)
+          cat > gradle.properties <<'EOF_2'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          android.useAndroidX=false
+          kotlin.code.style=official
+          EOF_2
+          mkdir -p $(dirname app/build.gradle.kts)
+          cat > app/build.gradle.kts <<'EOF_3'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "dev.mylauncher"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "dev.mylauncher"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "0.1"
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          EOF_3
+          mkdir -p $(dirname app/src/main/AndroidManifest.xml)
+          cat > app/src/main/AndroidManifest.xml <<'EOF_4'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <queries>
+                  <package android:name="com.innersloth.spacemafia" />
+              </queries>
+
+              <application
+                  android:allowBackup="false"
+                  android:label="My Launcher"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <activity android:name=".LogActivity" />
+              </application>
+          </manifest>
+          EOF_4
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/Logger.kt)
+          cat > app/src/main/java/dev/mylauncher/Logger.kt <<'EOF_5'
+          package dev.mylauncher
+
+          import android.content.Context
+          import java.io.File
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          object Logger {
+              private var file: File? = null
+
+              fun init(ctx: Context) {
+                  if (file != null) return
+                  file = File(ctx.filesDir, "launcher.log")
+                  val previous = Thread.getDefaultUncaughtExceptionHandler()
+                  Thread.setDefaultUncaughtExceptionHandler { t, e ->
+                      log("CRASH: " + android.util.Log.getStackTraceString(e))
+                      previous?.uncaughtException(t, e)
+                  }
+                  log("--- launcher started ---")
+              }
+
+              @Synchronized
+              fun log(msg: String) {
+                  val f = file ?: return
+                  try {
+                      if (f.length() > 200_000) f.writeText("")
+                      val time = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+                      f.appendText("$time $msg\n")
+                  } catch (_: Exception) {
+                  }
+              }
+
+              fun read(): String = try {
+                  file?.readText() ?: ""
+              } catch (_: Exception) {
+                  ""
+              }
+
+              fun clear() {
+                  try {
+                      file?.writeText("")
+                  } catch (_: Exception) {
+                  }
+              }
+          }
+          EOF_5
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/ModStore.kt)
+          cat > app/src/main/java/dev/mylauncher/ModStore.kt <<'EOF_6'
+          package dev.mylauncher
+
+          import android.content.Context
+          import android.net.Uri
+          import android.provider.OpenableColumns
+          import java.io.File
+
+          data class Mod(val name: String, val sizeKb: Long, val enabled: Boolean)
+
+          class ModStore(private val ctx: Context) {
+              private val dir = File(ctx.filesDir, "mods").apply { mkdirs() }
+              private val prefs = ctx.getSharedPreferences("mods", Context.MODE_PRIVATE)
+
+              private fun disabledSet(): MutableSet<String> =
+                  HashSet(prefs.getStringSet("disabled", emptySet()) ?: emptySet())
+
+              fun list(): List<Mod> {
+                  val off = disabledSet()
+                  return dir.listFiles()
+                      ?.filter { it.isFile }
+                      ?.sortedBy { it.name.lowercase() }
+                      ?.map { Mod(it.name, it.length() / 1024, it.name !in off) }
+                      ?: emptyList()
+              }
+
+              fun import(uri: Uri): String {
+                  val raw = ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                      ?.use { if (it.moveToFirst()) it.getString(0) else null }
+                      ?: "mod_" + System.currentTimeMillis()
+                  val name = raw.replace(Regex("[^A-Za-z0-9._ -]"), "_")
+                  val target = File(dir, name)
+                  ctx.contentResolver.openInputStream(uri)?.use { input ->
+                      target.outputStream().use { output -> input.copyTo(output) }
+                  } ?: throw IllegalStateException("Cannot open file")
+                  Logger.log("Mod imported: $name (" + target.length() / 1024 + " KB)")
+                  return name
+              }
+
+              fun setEnabled(name: String, enabled: Boolean) {
+                  val set = disabledSet()
+                  if (enabled) set.remove(name) else set.add(name)
+                  prefs.edit().putStringSet("disabled", set).apply()
+                  Logger.log("Mod " + name + (if (enabled) " enabled" else " disabled"))
+              }
+
+              fun delete(name: String) {
+                  File(dir, name).delete()
+                  val set = disabledSet()
+                  set.remove(name)
+                  prefs.edit().putStringSet("disabled", set).apply()
+                  Logger.log("Mod deleted: $name")
+              }
+          }
+          EOF_6
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/MainActivity.kt)
+          cat > app/src/main/java/dev/mylauncher/MainActivity.kt <<'EOF_7'
+          package dev.mylauncher
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.graphics.Color
+          import android.os.Bundle
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.Switch
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+
+              companion object {
+                  const val AMONG_US = "com.innersloth.spacemafia"
+                  const val REQ_PICK = 1001
+              }
+
+              private lateinit var store: ModStore
+              private lateinit var status: TextView
+              private lateinit var modsBox: LinearLayout
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun text(s: String, size: Float, color: Int = Color.WHITE) = TextView(this).apply {
+                  text = s
+                  textSize = size
+                  setTextColor(color)
+              }
+
+              private fun button(s: String, onClick: () -> Unit) = Button(this).apply {
+                  text = s
+                  setOnClickListener { onClick() }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  Logger.init(this)
+                  store = ModStore(this)
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(16), dp(24), dp(16), dp(16))
+                  }
+                  root.addView(text("My Launcher", 26f))
+                  status = text("", 15f, Color.LTGRAY).apply { setPadding(0, dp(8), 0, dp(12)) }
+                  root.addView(status)
+
+                  root.addView(button("Запустить Among Us") { launchGame() })
+                  root.addView(button("Добавить мод (файл)") { pickMod() })
+
+                  root.addView(text("Моды", 18f).apply { setPadding(0, dp(16), 0, dp(4)) })
+                  modsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  root.addView(modsBox)
+
+                  root.addView(button("Показать лог") {
+                      startActivity(Intent(this, LogActivity::class.java))
+                  }.apply { (this as Button).setPadding(dp(8), dp(8), dp(8), dp(8)) })
+
+                  val scroll = ScrollView(this).apply {
+                      setBackgroundColor(Color.parseColor("#121212"))
+                      addView(root, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                  }
+                  setContentView(scroll)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refresh()
+              }
+
+              private fun refresh() {
+                  val ver = try {
+                      packageManager.getPackageInfo(AMONG_US, 0).versionName
+                  } catch (_: Exception) {
+                      null
+                  }
+                  status.text = if (ver != null) "Among Us найдена, версия $ver" else "Among Us не найдена на этом устройстве"
+
+                  modsBox.removeAllViews()
+                  val mods = store.list()
+                  if (mods.isEmpty()) {
+                      modsBox.addView(text("Модов пока нет", 14f, Color.GRAY))
+                  }
+                  for (m in mods) {
+                      val row = LinearLayout(this).apply {
+                          orientation = LinearLayout.HORIZONTAL
+                          setPadding(0, dp(4), 0, dp(4))
+                      }
+                      val sw = Switch(this).apply {
+                          text = m.name + " (" + m.sizeKb + " КБ)"
+                          setTextColor(Color.WHITE)
+                          isChecked = m.enabled
+                          setOnCheckedChangeListener { _, checked -> store.setEnabled(m.name, checked) }
+                      }
+                      row.addView(sw, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                      row.addView(Button(this).apply {
+                          text = "Удалить"
+                          setOnClickListener {
+                              store.delete(m.name)
+                              refresh()
+                          }
+                      })
+                      modsBox.addView(row)
+                  }
+              }
+
+              private fun launchGame() {
+                  val intent = packageManager.getLaunchIntentForPackage(AMONG_US)
+                  if (intent == null) {
+                      Toast.makeText(this, "Among Us не установлена", Toast.LENGTH_LONG).show()
+                      Logger.log("Launch failed: Among Us not installed")
+                  } else {
+                      Logger.log("Launching Among Us")
+                      startActivity(intent)
+                  }
+              }
+
+              private fun pickMod() {
+                  val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                      addCategory(Intent.CATEGORY_OPENABLE)
+                      type = "*/*"
+                  }
+                  @Suppress("DEPRECATION")
+                  startActivityForResult(i, REQ_PICK)
+              }
+
+              @Suppress("DEPRECATION")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode != REQ_PICK || resultCode != RESULT_OK) return
+                  val uri = data?.data ?: return
+                  Thread {
+                      try {
+                          val name = store.import(uri)
+                          runOnUiThread {
+                              Toast.makeText(this, "Добавлено: $name", Toast.LENGTH_SHORT).show()
+                              refresh()
+                          }
+                      } catch (e: Exception) {
+                          Logger.log("Import error: " + e)
+                          runOnUiThread { Toast.makeText(this, "Ошибка импорта, см. лог", Toast.LENGTH_LONG).show() }
+                      }
+                  }.start()
+              }
+          }
+          EOF_7
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/LogActivity.kt)
+          cat > app/src/main/java/dev/mylauncher/LogActivity.kt <<'EOF_8'
+          package dev.mylauncher
+
+          import android.app.Activity
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.content.Context
+          import android.graphics.Color
+          import android.os.Bundle
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class LogActivity : Activity() {
+
+              private lateinit var logView: TextView
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  Logger.init(this)
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(Color.parseColor("#121212"))
+                      setPadding(dp(12), dp(24), dp(12), dp(12))
+                  }
+
+                  val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  bar.addView(Button(this).apply {
+                      text = "Копировать"
+                      setOnClickListener {
+                          val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                          cm.setPrimaryClip(ClipData.newPlainText("log", Logger.read()))
+                          Toast.makeText(this@LogActivity, "Скопировано", Toast.LENGTH_SHORT).show()
+                      }
+                  }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  bar.addView(Button(this).apply {
+                      text = "Очистить"
+                      setOnClickListener {
+                          Logger.clear()
+                          logView.text = ""
+                      }
+                  }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  root.addView(bar)
+
+                  logView = TextView(this).apply {
+                      setTextColor(Color.parseColor("#B0FFB0"))
+                      textSize = 12f
+                      setTextIsSelectable(true)
+                      text = Logger.read()
+                  }
+                  val scroll = ScrollView(this)
+                  scroll.addView(logView)
+                  root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+                  setContentView(root)
+              }
+          }
+          EOF_8
+
+      - name: Build
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MyLauncher-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
