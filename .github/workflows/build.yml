@@ -201,7 +201,10 @@ jobs:
                   zout.closeEntry()
               }
 
-              fun patch(src: File, dst: File, oldPkg: String, newPkg: String, proxy: ByteArray?, log: (String) -> Unit) {
+              fun patch(
+                  src: File, dst: File, oldPkg: String, newPkg: String,
+                  proxy: ByteArray?, extraAssets: Map<String, ByteArray>? = null, log: (String) -> Unit
+              ) {
                   var proxyDone = false
                   ZipFile(src).use { zin ->
                       val counting = Counting(BufferedOutputStream(FileOutputStream(dst), 1 shl 16))
@@ -238,6 +241,34 @@ jobs:
                       }
                   }
                   if (proxy != null && !proxyDone) log("ВНИМАНИЕ: libmain.so не найден, proxy не внедрён")
+                  if (extraAssets != null && extraAssets.isNotEmpty()) {
+                      log("дописываю дополнительные файлы (" + extraAssets.size + ")...")
+                      appendExtra(dst, extraAssets, log)
+                  }
+              }
+
+              /** Дописывает дополнительные файлы (например, assets/mods/*.so) в уже открытый выходной APK. */
+              private fun appendExtra(dst: File, extraAssets: Map<String, ByteArray>, log: (String) -> Unit) {
+                  val tmp = File(dst.parentFile, dst.name + ".tmp")
+                  ZipFile(dst).use { zin ->
+                      val counting = Counting(BufferedOutputStream(FileOutputStream(tmp), 1 shl 16))
+                      ZipOutputStream(counting).use { zout ->
+                          zout.setLevel(Deflater.BEST_SPEED)
+                          val buf = ByteArray(1 shl 16)
+                          val entries = zin.entries()
+                          while (entries.hasMoreElements()) {
+                              val e = entries.nextElement()
+                              if (e.isDirectory) continue
+                              copyEntry(zin, e, zout, counting, e.name, buf)
+                          }
+                          for ((name, data) in extraAssets) {
+                              putBytes(zout, counting, name, data, false)
+                              log("добавлен файл: $name (" + data.size / 1024 + " КБ)")
+                          }
+                      }
+                  }
+                  dst.delete()
+                  tmp.renameTo(dst)
               }
           }
           EOF_2
@@ -491,6 +522,16 @@ jobs:
                   }
                   Logger.log("Путь лаунчера для хука: " + ctx.applicationInfo.sourceDir)
 
+                  // Пробный мод v1: лежит в assets самого лаунчера, встраиваем его в копию игры.
+                  val demoMod = try {
+                      ctx.assets.open("mods/demo_mod.so").use { it.readBytes() }
+                  } catch (e: Exception) {
+                      say("Нет пробного мода в лаунчере: $e")
+                      null
+                  }
+                  val extraAssets: Map<String, ByteArray>? =
+                      if (demoMod != null) mapOf("assets/mods/demo_mod.so" to demoMod) else null
+
                   val work = File(ctx.filesDir, "clone")
                   work.deleteRecursively()
                   work.mkdirs()
@@ -503,9 +544,12 @@ jobs:
                       val out = File(work, src.name)
                       val t0 = System.currentTimeMillis()
                       say("(" + (i + 1) + "/" + sources.size + ") Патчу " + src.name)
-                      ApkPatcher.patch(src, tmp, OLD_PKG, NEW_PKG, if (src.name.contains("arm64")) proxy else null) {
-                          Logger.log("   $it")
-                      }
+                      val assetsForThisFile = if (src.name == "base.apk") extraAssets else null
+                      ApkPatcher.patch(
+                          src, tmp, OLD_PKG, NEW_PKG,
+                          proxy = if (src.name.contains("arm64")) proxy else null,
+                          extraAssets = assetsForThisFile
+                      ) { Logger.log("   $it") }
                       say("(" + (i + 1) + "/" + sources.size + ") Подписываю " + src.name)
                       Signer.sign(tmp, out)
                       tmp.delete()
