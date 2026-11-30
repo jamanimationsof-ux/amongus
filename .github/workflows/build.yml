@@ -1418,18 +1418,104 @@ jobs:
           android.useAndroidX=true
           kotlin.code.style=official
           EOF_19
+          mkdir -p $(dirname native/demo_mod.c)
+          cat > native/demo_mod.c <<'EOF_20'
+          /*
+           * Пробный мод v1. Показывает, как устроен интерфейс между нашим загрузчиком и модом.
+           * Любой мод v1 — это .so-библиотека с одной обязательной функцией mylauncher_mod_init.
+           */
+          #include <stdio.h>
+
+          typedef void (*mlapi_log_fn)(const char *msg);
+          typedef const void *(*mlapi_find_class_fn)(const char *ns, const char *name);
+          typedef const void *(*mlapi_find_field_fn)(const void *klass, const char *name);
+          typedef int (*mlapi_field_offset_fn)(const void *field);
+
+          typedef struct {
+              int version;
+              mlapi_log_fn log;
+              mlapi_find_class_fn find_class;
+              mlapi_find_field_fn find_field;
+              mlapi_field_offset_fn field_offset;
+          } MlApi;
+
+          __attribute__((visibility("default")))
+          void mylauncher_mod_init(const MlApi *api) {
+              api->log("demo mod: привет из первого тестового мода!");
+
+              const void *klass = api->find_class("", "PlayerControl");
+              if (klass == 0) {
+                  api->log("demo mod: класс PlayerControl не найден через API мода");
+                  return;
+              }
+              api->log("demo mod: класс PlayerControl найден");
+
+              const void *field = api->find_field(klass, "moveSpeed");
+              if (field == 0) {
+                  api->log("demo mod: поле moveSpeed не найдено");
+                  return;
+              }
+
+              int off = api->field_offset(field);
+              char buf[160];
+              sprintf(buf, "demo mod: поле moveSpeed найдено, смещение внутри объекта = %d байт", off);
+              api->log(buf);
+              api->log("demo mod: ВСЁ ГОТОВО, цепочка загрузчик -> мод -> движок работает");
+          }
+          EOF_20
           mkdir -p $(dirname native/proxy.c)
-          cat > native/proxy.c <<'EOF_20'
+          cat > native/proxy.c <<'EOF_21'
           #include <jni.h>
           #include <dlfcn.h>
           #include <string.h>
+          #include <stdlib.h>
+          #include <pthread.h>
+          #include <unistd.h>
           #include <android/log.h>
+          #include <android/asset_manager.h>
+          #include <android/asset_manager_jni.h>
+          #include <stdio.h>
+          #include <sys/stat.h>
+          #include <sys/types.h>
 
           #define TAG "MyLauncherProxy"
 
           typedef jint (*OnLoadFn)(JavaVM *, void *);
 
-          /* Путь до APK лаунчера: лаунчер подставляет его вместо маркера при создании копии. */
+          /* --- IL2CPP: официальный, публичный C-API движка (il2cpp-api.h из Unity). --- */
+          typedef void *(*il2cpp_domain_get_t)(void);
+          typedef void *(*il2cpp_domain_get_assemblies_t)(const void *domain, size_t *size);
+          typedef const void *(*il2cpp_assembly_get_image_t)(const void *assembly);
+          typedef size_t (*il2cpp_image_get_class_count_t)(const void *image);
+          typedef const void *(*il2cpp_image_get_class_t)(const void *image, size_t index);
+          typedef const char *(*il2cpp_class_get_name_t)(const void *klass);
+          typedef const char *(*il2cpp_class_get_namespace_t)(const void *klass);
+          typedef const void *(*il2cpp_class_get_fields_t)(const void *klass, void **iter);
+          typedef const char *(*il2cpp_field_get_name_t)(const void *field);
+          typedef void *(*il2cpp_thread_attach_t)(const void *domain);
+          typedef const void *(*il2cpp_class_from_name_t)(const void *image, const char *ns, const char *name);
+          typedef const void *(*il2cpp_class_get_field_from_name_t)(const void *klass, const char *name);
+          typedef int (*il2cpp_field_get_offset_t)(const void *field);
+
+          static il2cpp_domain_get_t p_domain_get;
+          static il2cpp_domain_get_assemblies_t p_domain_get_assemblies;
+          static il2cpp_assembly_get_image_t p_assembly_get_image;
+          static il2cpp_image_get_class_count_t p_image_get_class_count;
+          static il2cpp_image_get_class_t p_image_get_class;
+          static il2cpp_class_get_name_t p_class_get_name;
+          static il2cpp_class_get_namespace_t p_class_get_namespace;
+          static il2cpp_class_get_fields_t p_class_get_fields;
+          static il2cpp_field_get_name_t p_field_get_name;
+          static il2cpp_thread_attach_t p_thread_attach;
+          static il2cpp_class_from_name_t p_class_from_name;
+          static il2cpp_class_get_field_from_name_t p_class_get_field_from_name;
+          static il2cpp_field_get_offset_t p_field_get_offset;
+
+          /* Для модуля поиска классов по всем сборкам сразу (мод не обязан знать, в какой сборке что лежит). */
+          static const void **g_images;
+          static size_t g_image_count;
+
+          static JavaVM *g_vm;
           static volatile char g_path[512] = "@@APK_PATH_MARKER@@";
 
           static JNIEnv *get_env(JavaVM *vm) {
@@ -1466,23 +1552,273 @@ jobs:
               if (s != NULL) toast_j(env, app, s);
           }
 
-          /* Если было исключение: показать его текст и вернуть 1. */
-          static int failed(JNIEnv *env, jobject app, const char *what) {
-              if (!(*env)->ExceptionCheck(env)) return 0;
-              jthrowable ex = (*env)->ExceptionOccurred(env);
-              (*env)->ExceptionClear(env);
-              __android_log_print(ANDROID_LOG_ERROR, TAG, "failed: %s", what);
-              toast(env, app, what);
-              jclass tc = (*env)->FindClass(env, "java/lang/Throwable");
-              if (tc != NULL && ex != NULL) {
-                  jmethodID ts = (*env)->GetMethodID(env, tc, "toString", "()Ljava/lang/String;");
-                  if (ts != NULL) {
-                      jstring s = (jstring) (*env)->CallObjectMethod(env, ex, ts);
-                      if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
-                      else if (s != NULL) toast_j(env, app, s);
-                  }
+          /* Шлёт строку в лог лаунчера (dev.mylauncher) тем же способом, каким мы показываем toast. */
+          static void send_log(JNIEnv *env, jobject app, const char *msg) {
+              jclass intentCls = (*env)->FindClass(env, "android/content/Intent");
+              if (intentCls == NULL) { (*env)->ExceptionClear(env); return; }
+              jmethodID ctor = (*env)->GetMethodID(env, intentCls, "<init>", "(Ljava/lang/String;)V");
+              jstring action = (*env)->NewStringUTF(env, "dev.mylauncher.GAME_LOG");
+              jobject intent = (*env)->NewObject(env, intentCls, ctor, action);
+              if ((*env)->ExceptionCheck(env) || intent == NULL) { (*env)->ExceptionClear(env); return; }
+
+              jmethodID setClassName = (*env)->GetMethodID(env, intentCls, "setClassName",
+                      "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;");
+              jstring pkg = (*env)->NewStringUTF(env, "dev.mylauncher");
+              jstring cls = (*env)->NewStringUTF(env, "dev.mylauncher.LogReceiver");
+              (*env)->CallObjectMethod(env, intent, setClassName, pkg, cls);
+              if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); return; }
+
+              jmethodID putExtra = (*env)->GetMethodID(env, intentCls, "putExtra",
+                      "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;");
+              jstring key = (*env)->NewStringUTF(env, "msg");
+              jstring val = (*env)->NewStringUTF(env, msg);
+              (*env)->CallObjectMethod(env, intent, putExtra, key, val);
+              if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); return; }
+
+              jclass ctxCls = (*env)->GetObjectClass(env, app);
+              jmethodID sendBroadcast = (*env)->GetMethodID(env, ctxCls, "sendBroadcast", "(Landroid/content/Intent;)V");
+              (*env)->CallVoidMethod(env, app, sendBroadcast, intent);
+              if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+          }
+
+          static int il2cpp_bind(void) {
+              void *h = dlopen("libil2cpp.so", RTLD_NOW | RTLD_NOLOAD);
+              if (h == NULL) {
+                  __android_log_print(ANDROID_LOG_ERROR, TAG, "libil2cpp.so ещё не загружена: %s", dlerror());
+                  return 0;
               }
-              return 1;
+              p_domain_get = (il2cpp_domain_get_t) dlsym(h, "il2cpp_domain_get");
+              p_domain_get_assemblies = (il2cpp_domain_get_assemblies_t) dlsym(h, "il2cpp_domain_get_assemblies");
+              p_assembly_get_image = (il2cpp_assembly_get_image_t) dlsym(h, "il2cpp_assembly_get_image");
+              p_image_get_class_count = (il2cpp_image_get_class_count_t) dlsym(h, "il2cpp_image_get_class_count");
+              p_image_get_class = (il2cpp_image_get_class_t) dlsym(h, "il2cpp_image_get_class");
+              p_class_get_name = (il2cpp_class_get_name_t) dlsym(h, "il2cpp_class_get_name");
+              p_class_get_namespace = (il2cpp_class_get_namespace_t) dlsym(h, "il2cpp_class_get_namespace");
+              p_class_get_fields = (il2cpp_class_get_fields_t) dlsym(h, "il2cpp_class_get_fields");
+              p_field_get_name = (il2cpp_field_get_name_t) dlsym(h, "il2cpp_field_get_name");
+              p_thread_attach = (il2cpp_thread_attach_t) dlsym(h, "il2cpp_thread_attach");
+              p_class_from_name = (il2cpp_class_from_name_t) dlsym(h, "il2cpp_class_from_name");
+              p_class_get_field_from_name = (il2cpp_class_get_field_from_name_t) dlsym(h, "il2cpp_class_get_field_from_name");
+              p_field_get_offset = (il2cpp_field_get_offset_t) dlsym(h, "il2cpp_field_get_offset");
+
+              return p_domain_get && p_domain_get_assemblies && p_assembly_get_image && p_image_get_class_count
+                  && p_image_get_class && p_class_get_name && p_class_get_fields && p_field_get_name && p_thread_attach
+                  && p_class_from_name && p_class_get_field_from_name && p_field_get_offset;
+          }
+
+          /* Собирает список всех загруженных сборок один раз, чтобы моды могли искать классы по имени
+             не заботясь о том, в какой именно сборке игры этот класс лежит. */
+          static void collect_images(void) {
+              const void *domain = p_domain_get();
+              size_t asmCount = 0;
+              void **assemblies = (void **) p_domain_get_assemblies(domain, &asmCount);
+              g_images = (const void **) calloc(asmCount, sizeof(void *));
+              g_image_count = 0;
+              for (size_t i = 0; i < asmCount; i++) {
+                  const void *image = p_assembly_get_image(assemblies[i]);
+                  if (image != NULL) g_images[g_image_count++] = image;
+              }
+          }
+
+          /* --- Функции, которые получает каждый мод через MlApi --- */
+          static JNIEnv *g_mod_env;
+          static jobject g_mod_app;
+
+          static void api_log(const char *msg) {
+              char buf[700];
+              snprintf(buf, sizeof(buf), "[MOD] %s", msg);
+              __android_log_print(ANDROID_LOG_INFO, TAG, "%s", buf);
+              if (g_mod_env != NULL && g_mod_app != NULL) {
+                  send_log(g_mod_env, g_mod_app, buf);
+              }
+          }
+
+          static const void *api_find_class(const char *ns, const char *name) {
+              for (size_t i = 0; i < g_image_count; i++) {
+                  const void *klass = p_class_from_name(g_images[i], ns, name);
+                  if (klass != NULL) return klass;
+              }
+              return NULL;
+          }
+
+          static const void *api_find_field(const void *klass, const char *name) {
+              if (klass == NULL) return NULL;
+              return p_class_get_field_from_name(klass, name);
+          }
+
+          static int api_field_offset(const void *field) {
+              if (field == NULL) return -1;
+              return p_field_get_offset(field);
+          }
+
+          typedef void (*mlapi_log_fn)(const char *msg);
+          typedef const void *(*mlapi_find_class_fn)(const char *ns, const char *name);
+          typedef const void *(*mlapi_find_field_fn)(const void *klass, const char *name);
+          typedef int (*mlapi_field_offset_fn)(const void *field);
+
+          typedef struct {
+              int version;
+              mlapi_log_fn log;
+              mlapi_find_class_fn find_class;
+              mlapi_find_field_fn find_field;
+              mlapi_field_offset_fn field_offset;
+          } MlApi;
+
+          typedef void (*mod_init_fn)(const MlApi *api);
+
+          /* Достаёт .so-моды из assets/mods/ внутри APK и запускает каждый. */
+          static void load_mods(JNIEnv *env, jobject app) {
+              jclass ctxCls = (*env)->GetObjectClass(env, app);
+              jmethodID getAssets = (*env)->GetMethodID(env, ctxCls, "getAssets", "()Landroid/content/res/AssetManager;");
+              jmethodID getFilesDir = (*env)->GetMethodID(env, ctxCls, "getFilesDir", "()Ljava/io/File;");
+              if (getAssets == NULL || getFilesDir == NULL) { (*env)->ExceptionClear(env); return; }
+
+              jobject assetMgrObj = (*env)->CallObjectMethod(env, app, getAssets);
+              jobject filesDirObj = (*env)->CallObjectMethod(env, app, getFilesDir);
+              if ((*env)->ExceptionCheck(env) || assetMgrObj == NULL || filesDirObj == NULL) {
+                  (*env)->ExceptionClear(env);
+                  return;
+              }
+              jclass fileCls = (*env)->GetObjectClass(env, filesDirObj);
+              jmethodID getPath = (*env)->GetMethodID(env, fileCls, "getPath", "()Ljava/lang/String;");
+              jstring filesPathJ = (jstring) (*env)->CallObjectMethod(env, filesDirObj, getPath);
+              const char *filesPathC = (*env)->GetStringUTFChars(env, filesPathJ, NULL);
+              char modsDir[600];
+              snprintf(modsDir, sizeof(modsDir), "%s/mods_extracted", filesPathC);
+              (*env)->ReleaseStringUTFChars(env, filesPathJ, filesPathC);
+              mkdir(modsDir, 0771);
+
+              AAssetManager *mgr = AAssetManager_fromJava(env, assetMgrObj);
+              if (mgr == NULL) { api_log("AAssetManager недоступен"); return; }
+              AAssetDir *dir = AAssetManager_openDir(mgr, "mods");
+              if (dir == NULL) { api_log("папка assets/mods отсутствует в APK"); return; }
+
+              const char *fname;
+              int modCount = 0;
+              while ((fname = AAssetDir_getNextFileName(dir)) != NULL) {
+                  char assetPath[300];
+                  snprintf(assetPath, sizeof(assetPath), "mods/%s", fname);
+                  AAsset *asset = AAssetManager_open(mgr, assetPath, AASSET_MODE_BUFFER);
+                  if (asset == NULL) continue;
+
+                  char outPath[700];
+                  snprintf(outPath, sizeof(outPath), "%s/%s", modsDir, fname);
+                  FILE *out = fopen(outPath, "wb");
+                  if (out != NULL) {
+                      off_t len = AAsset_getLength(asset);
+                      const void *buf = AAsset_getBuffer(asset);
+                      if (buf != NULL) fwrite(buf, 1, (size_t) len, out);
+                      fclose(out);
+                  }
+                  AAsset_close(asset);
+
+                  void *h = dlopen(outPath, RTLD_NOW);
+                  if (h == NULL) {
+                      char msg[400];
+                      snprintf(msg, sizeof(msg), "мод %s не загрузился: %s", fname, dlerror());
+                      api_log(msg);
+                      continue;
+                  }
+                  mod_init_fn init = (mod_init_fn) dlsym(h, "mylauncher_mod_init");
+                  if (init == NULL) {
+                      char msg[300];
+                      snprintf(msg, sizeof(msg), "мод %s: нет функции mylauncher_mod_init", fname);
+                      api_log(msg);
+                      continue;
+                  }
+                  char msg[300];
+                  snprintf(msg, sizeof(msg), "запускаю мод: %s", fname);
+                  api_log(msg);
+
+                  MlApi api = { 1, api_log, api_find_class, api_find_field, api_field_offset };
+                  init(&api);
+                  modCount++;
+              }
+              AAssetDir_close(dir);
+
+              char summary[100];
+              snprintf(summary, sizeof(summary), "загрузка модов завершена, запущено: %d", modCount);
+              api_log(summary);
+          }
+
+          /* Ищет класс PlayerControl во всех загруженных сборках и перечисляет его поля. */
+          static void *probe_thread(void *arg) {
+              (void) arg;
+              sleep(8); /* даём игре время создать домен и загрузить свои сборки */
+
+              JNIEnv *env = NULL;
+              if ((*g_vm)->AttachCurrentThread(g_vm, &env, NULL) != JNI_OK) return NULL;
+              jobject app = current_app(env);
+              if (app == NULL) { (*g_vm)->DetachCurrentThread(g_vm); return NULL; }
+
+              if (!il2cpp_bind()) {
+                  send_log(env, app, "IL2CPP PROBE: не удалось получить функции il2cpp_* из памяти процесса");
+                  (*g_vm)->DetachCurrentThread(g_vm);
+                  return NULL;
+              }
+              send_log(env, app, "== IL2CPP LIVE PROBE ==");
+
+              const void *domain = p_domain_get();
+              p_thread_attach(domain);
+
+              collect_images();
+              char buf[256];
+              snprintf(buf, sizeof(buf), "Сборок (assemblies) загружено: %zu", g_image_count);
+              send_log(env, app, buf);
+
+              const void *targetClass = NULL;
+              for (size_t i = 0; i < g_image_count; i++) {
+                  const void *image = g_images[i];
+                  size_t classCount = p_image_get_class_count(image);
+                  for (size_t j = 0; j < classCount; j++) {
+                      const void *klass = p_image_get_class(image, j);
+                      if (klass == NULL) continue;
+                      const char *name = p_class_get_name(klass);
+                      if (name != NULL && strcmp(name, "PlayerControl") == 0) {
+                          targetClass = klass;
+                          break;
+                      }
+                  }
+                  if (targetClass != NULL) break;
+              }
+
+              if (targetClass == NULL) {
+                  send_log(env, app, "Класс PlayerControl не найден ни в одной сборке");
+              } else {
+                  const char *ns = p_class_get_namespace ? p_class_get_namespace(targetClass) : "";
+                  snprintf(buf, sizeof(buf), "Класс найден: %s.PlayerControl", ns != NULL ? ns : "");
+                  send_log(env, app, buf);
+
+                  void *iter = NULL;
+                  int count = 0;
+                  char list[1800];
+                  list[0] = 0;
+                  const void *field;
+                  while ((field = p_class_get_fields(targetClass, &iter)) != NULL) {
+                      const char *fname = p_field_get_name(field);
+                      if (fname == NULL) continue;
+                      count++;
+                      size_t curLen = strlen(list);
+                      if (curLen < sizeof(list) - 64) {
+                          strcat(list, fname);
+                          strcat(list, ", ");
+                      }
+                  }
+                  snprintf(buf, sizeof(buf), "Полей у PlayerControl: %d", count);
+                  send_log(env, app, buf);
+                  send_log(env, app, list);
+              }
+
+              send_log(env, app, "== IL2CPP LIVE PROBE END ==");
+
+              g_mod_env = env;
+              g_mod_app = app;
+              send_log(env, app, "== MOD LOADER ==");
+              load_mods(env, app);
+              send_log(env, app, "== MOD LOADER END ==");
+
+              (*g_vm)->DetachCurrentThread(g_vm);
+              return NULL;
           }
 
           static void run_hook(JavaVM *vm) {
@@ -1508,24 +1844,25 @@ jobs:
               jmethodID gcl = (*env)->GetMethodID(env, appc, "getClassLoader", "()Ljava/lang/ClassLoader;");
               if (ctor == NULL || gcl == NULL) { (*env)->ExceptionClear(env); return; }
               jobject parent = (*env)->CallObjectMethod(env, app, gcl);
-              if (failed(env, app, "hook: getClassLoader")) return;
+              if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); return; }
 
               jobject loader = (*env)->NewObject(env, dcl, ctor, jpath, NULL, NULL, parent);
-              if (failed(env, app, "hook: DexClassLoader")) return;
+              if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); return; }
 
               jmethodID lc = (*env)->GetMethodID(env, dcl, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
               jstring cname = (*env)->NewStringUTF(env, "dev.mylauncher.hook.GameHook");
               jclass hook = (jclass) (*env)->CallObjectMethod(env, loader, lc, cname);
-              if (failed(env, app, "hook: loadClass") || hook == NULL) return;
+              if ((*env)->ExceptionCheck(env) || hook == NULL) { (*env)->ExceptionClear(env); return; }
 
               jmethodID init = (*env)->GetStaticMethodID(env, hook, "init", "(Landroid/app/Application;)V");
-              if (failed(env, app, "hook: init method") || init == NULL) return;
+              if ((*env)->ExceptionCheck(env) || init == NULL) { (*env)->ExceptionClear(env); return; }
               (*env)->CallStaticVoidMethod(env, hook, init, app);
-              if (failed(env, app, "hook: init call")) return;
+              if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); return; }
               __android_log_print(ANDROID_LOG_INFO, TAG, "hook started");
           }
 
           JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
+              g_vm = vm;
               __android_log_print(ANDROID_LOG_INFO, TAG, "proxy loaded");
               jint version = JNI_VERSION_1_6;
 
@@ -1539,14 +1876,18 @@ jobs:
                   OnLoadFn orig = (OnLoadFn) dlsym(h, "JNI_OnLoad");
                   if (orig != NULL) version = orig(vm, reserved);
                   __android_log_print(ANDROID_LOG_INFO, TAG, "original libmain loaded");
-                  if (app != NULL) toast(env, app, "MyLauncher: proxy v2 загружен");
               }
               run_hook(vm);
+
+              pthread_t t;
+              pthread_create(&t, NULL, probe_thread, NULL);
+              pthread_detach(t);
+
               return version;
           }
-          EOF_20
+          EOF_21
           mkdir -p $(dirname settings.gradle.kts)
-          cat > settings.gradle.kts <<'EOF_21'
+          cat > settings.gradle.kts <<'EOF_22'
           pluginManagement {
               repositories {
                   google()
@@ -1563,7 +1904,7 @@ jobs:
           }
           rootProject.name = "MyLauncher"
           include(":app")
-          EOF_21
+          EOF_22
 
       - name: Build proxy library
         run: |
@@ -1571,9 +1912,10 @@ jobs:
           CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
           echo "NDK: $NDK"
           ls "$CLANG"
-          mkdir -p app/src/main/assets
-          "$CLANG" -shared -fPIC -O2 -Wl,-z,max-page-size=16384 -o app/src/main/assets/libmain_proxy.so native/proxy.c -llog -ldl
-          ls -l app/src/main/assets
+          mkdir -p app/src/main/assets/mods
+          "$CLANG" -shared -fPIC -O2 -Wl,-z,max-page-size=16384 -o app/src/main/assets/libmain_proxy.so native/proxy.c -llog -ldl -landroid
+          "$CLANG" -shared -fPIC -O2 -Wl,-z,max-page-size=16384 -o app/src/main/assets/mods/demo_mod.so native/demo_mod.c
+          ls -l app/src/main/assets app/src/main/assets/mods
 
       - name: Create signing key
         run: |
