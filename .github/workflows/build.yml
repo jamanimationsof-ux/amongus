@@ -1465,8 +1465,9 @@ jobs:
           mkdir -p $(dirname native/demo_mod.c)
           cat > native/demo_mod.c <<'EOF_20'
           /*
-           * Пробный мод v1. Показывает, как устроен интерфейс между нашим загрузчиком и модом.
-           * Любой мод v1 — это .so-библиотека с одной обязательной функцией mylauncher_mod_init.
+           * Пробный мод v2: меняет скорость твоего персонажа.
+           * Обязательная функция: mylauncher_mod_init (один раз при загрузке).
+           * Необязательная: mylauncher_mod_tick (вызывается примерно 10 раз в секунду).
            */
           #include <stdio.h>
 
@@ -1474,6 +1475,7 @@ jobs:
           typedef const void *(*mlapi_find_class_fn)(const char *ns, const char *name);
           typedef const void *(*mlapi_find_field_fn)(const void *klass, const char *name);
           typedef int (*mlapi_field_offset_fn)(const void *field);
+          typedef void *(*mlapi_get_static_object_fn)(const void *klass, const char *fieldName);
 
           typedef struct {
               int version;
@@ -1481,49 +1483,73 @@ jobs:
               mlapi_find_class_fn find_class;
               mlapi_find_field_fn find_field;
               mlapi_field_offset_fn field_offset;
+              mlapi_get_static_object_fn get_static_object;
           } MlApi;
 
-          /* Пробует найти поле по одному из нескольких возможных имён и сообщает, что нашлось. */
-          static void try_field(const MlApi *api, const char *className, const void *klass, const char *fieldName) {
-              if (klass == 0) return;
-              const void *field = api->find_field(klass, fieldName);
-              char buf[200];
-              if (field != 0) {
-                  int off = api->field_offset(field);
-                  sprintf(buf, "  [ЕСТЬ] %s.%s, смещение = %d", className, fieldName, off);
-              } else {
-                  sprintf(buf, "  [нет]  %s.%s", className, fieldName);
+          #define SPEED_MULTIPLIER 2.0f
+
+          static const void *g_playerControl = 0;
+          static int g_offMyPhysics = -1;
+          static int g_offSpeed = -1;
+          static int g_state = 0;          /* 0 = ещё не искали, 1 = ждём игрока, 2 = скорость применена */
+          static float g_target = 0.0f;
+
+          __attribute__((visibility("default")))
+          void mylauncher_mod_init(const MlApi *api) {
+              api->log("speed mod: старт");
+              if (api->version < 2 || api->get_static_object == 0) {
+                  api->log("speed mod: нужен API версии 2, мод отключён");
+                  return;
               }
+
+              g_playerControl = api->find_class("", "PlayerControl");
+              const void *playerPhysics = api->find_class("", "PlayerPhysics");
+              if (g_playerControl == 0 || playerPhysics == 0) {
+                  api->log("speed mod: не найдены классы PlayerControl/PlayerPhysics");
+                  return;
+              }
+
+              const void *fMyPhysics = api->find_field(g_playerControl, "MyPhysics");
+              const void *fSpeed = api->find_field(playerPhysics, "Speed");
+              if (fMyPhysics == 0 || fSpeed == 0) {
+                  api->log("speed mod: не найдены поля MyPhysics/Speed");
+                  return;
+              }
+
+              g_offMyPhysics = api->field_offset(fMyPhysics);
+              g_offSpeed = api->field_offset(fSpeed);
+              char buf[160];
+              sprintf(buf, "speed mod: готов, смещения: MyPhysics=%d, Speed=%d. Зайди в лобби или игру.",
+                      g_offMyPhysics, g_offSpeed);
               api->log(buf);
           }
 
           __attribute__((visibility("default")))
-          void mylauncher_mod_init(const MlApi *api) {
-              api->log("demo mod: привет из первого тестового мода!");
+          void mylauncher_mod_tick(const MlApi *api) {
+              if (g_offMyPhysics < 0 || g_offSpeed < 0) return;
 
-              const void *playerControl = api->find_class("", "PlayerControl");
-              if (playerControl == 0) {
-                  api->log("demo mod: класс PlayerControl не найден");
+              void *local = api->get_static_object(g_playerControl, "LocalPlayer");
+              if (local == 0) {
+                  if (g_state != 1) {
+                      g_state = 1;
+                      api->log("speed mod: игрока пока нет, жду (зайди в лобби или игру)");
+                  }
                   return;
               }
-              api->log("demo mod: класс PlayerControl найден");
 
-              const void *playerPhysics = api->find_class("", "PlayerPhysics");
-              if (playerPhysics != 0) {
-                  api->log("demo mod: класс PlayerPhysics найден");
-              } else {
-                  api->log("demo mod: класс PlayerPhysics НЕ найден");
+              void *physics = *(void **) ((char *) local + g_offMyPhysics);
+              if (physics == 0) return;
+
+              float *speed = (float *) ((char *) physics + g_offSpeed);
+              if (g_state != 2) {
+                  float original = *speed;
+                  g_target = original * SPEED_MULTIPLIER;
+                  char buf[160];
+                  sprintf(buf, "speed mod: игрок найден. Скорость была %.2f, ставлю %.2f", original, g_target);
+                  api->log(buf);
+                  g_state = 2;
               }
-
-              api->log("demo mod: ищу поле скорости среди кандидатов...");
-              const char *candidates[] = { "Speed", "MoveSpeed", "moveSpeed", "PlayerSpeed", "PlayerSpeedMod", "SpeedMod" };
-              int n = (int) (sizeof(candidates) / sizeof(candidates[0]));
-              for (int i = 0; i < n; i++) {
-                  try_field(api, "PlayerControl", playerControl, candidates[i]);
-                  try_field(api, "PlayerPhysics", playerPhysics, candidates[i]);
-              }
-
-              api->log("demo mod: ВСЁ ГОТОВО, цепочка загрузчик -> мод -> движок работает");
+              if (*speed != g_target) *speed = g_target;
           }
           EOF_20
           mkdir -p $(dirname native/proxy.c)
@@ -1559,6 +1585,7 @@ jobs:
           typedef const void *(*il2cpp_class_from_name_t)(const void *image, const char *ns, const char *name);
           typedef const void *(*il2cpp_class_get_field_from_name_t)(const void *klass, const char *name);
           typedef int (*il2cpp_field_get_offset_t)(const void *field);
+          typedef void (*il2cpp_field_static_get_value_t)(void *field, void *value);
 
           static il2cpp_domain_get_t p_domain_get;
           static il2cpp_domain_get_assemblies_t p_domain_get_assemblies;
@@ -1573,6 +1600,7 @@ jobs:
           static il2cpp_class_from_name_t p_class_from_name;
           static il2cpp_class_get_field_from_name_t p_class_get_field_from_name;
           static il2cpp_field_get_offset_t p_field_get_offset;
+          static il2cpp_field_static_get_value_t p_field_static_get_value;
 
           /* Для модуля поиска классов по всем сборкам сразу (мод не обязан знать, в какой сборке что лежит). */
           static const void **g_images;
@@ -1663,6 +1691,7 @@ jobs:
               p_class_from_name = (il2cpp_class_from_name_t) dlsym(h, "il2cpp_class_from_name");
               p_class_get_field_from_name = (il2cpp_class_get_field_from_name_t) dlsym(h, "il2cpp_class_get_field_from_name");
               p_field_get_offset = (il2cpp_field_get_offset_t) dlsym(h, "il2cpp_field_get_offset");
+              p_field_static_get_value = (il2cpp_field_static_get_value_t) dlsym(h, "il2cpp_field_static_get_value");
 
               return p_domain_get && p_domain_get_assemblies && p_assembly_get_image && p_image_get_class_count
                   && p_image_get_class && p_class_get_name && p_class_get_fields && p_field_get_name && p_thread_attach
@@ -1714,10 +1743,22 @@ jobs:
               return p_field_get_offset(field);
           }
 
+          /* Читает значение статического поля-ссылки (например PlayerControl.LocalPlayer). */
+          static void *api_get_static_object(const void *klass, const char *fieldName) {
+              if (klass == NULL || p_field_static_get_value == NULL) return NULL;
+              const void *field = p_class_get_field_from_name(klass, fieldName);
+              if (field == NULL) return NULL;
+              void *value = NULL;
+              p_field_static_get_value((void *) field, &value);
+              return value;
+          }
+
           typedef void (*mlapi_log_fn)(const char *msg);
           typedef const void *(*mlapi_find_class_fn)(const char *ns, const char *name);
           typedef const void *(*mlapi_find_field_fn)(const void *klass, const char *name);
           typedef int (*mlapi_field_offset_fn)(const void *field);
+
+          typedef void *(*mlapi_get_static_object_fn)(const void *klass, const char *fieldName);
 
           typedef struct {
               int version;
@@ -1725,9 +1766,15 @@ jobs:
               mlapi_find_class_fn find_class;
               mlapi_find_field_fn find_field;
               mlapi_field_offset_fn field_offset;
+              mlapi_get_static_object_fn get_static_object; /* появилось в v2, лежит в конце: моды v1 не ломаются */
           } MlApi;
 
           typedef void (*mod_init_fn)(const MlApi *api);
+          typedef void (*mod_tick_fn)(const MlApi *api);
+
+          static MlApi g_api;
+          static mod_tick_fn g_ticks[16];
+          static int g_tick_count = 0;
 
           /* Достаёт .so-моды из assets/mods/ внутри APK и запускает каждый. */
           static void load_mods(JNIEnv *env, jobject app) {
@@ -1793,8 +1840,19 @@ jobs:
                   snprintf(msg, sizeof(msg), "запускаю мод: %s", fname);
                   api_log(msg);
 
-                  MlApi api = { 1, api_log, api_find_class, api_find_field, api_field_offset };
-                  init(&api);
+                  g_api.version = 2;
+                  g_api.log = api_log;
+                  g_api.find_class = api_find_class;
+                  g_api.find_field = api_find_field;
+                  g_api.field_offset = api_field_offset;
+                  g_api.get_static_object = api_get_static_object;
+                  init(&g_api);
+
+                  mod_tick_fn tick = (mod_tick_fn) dlsym(h, "mylauncher_mod_tick");
+                  if (tick != NULL && g_tick_count < 16) {
+                      g_ticks[g_tick_count++] = tick;
+                      api_log("у мода есть mylauncher_mod_tick, будет вызываться регулярно");
+                  }
                   modCount++;
               }
               AAssetDir_close(dir);
@@ -1879,6 +1937,16 @@ jobs:
               send_log(env, app, "== MOD LOADER ==");
               load_mods(env, app);
               send_log(env, app, "== MOD LOADER END ==");
+
+              if (p_field_static_get_value == NULL) {
+                  send_log(env, app, "ВНИМАНИЕ: il2cpp_field_static_get_value недоступна, get_static_object вернёт NULL");
+              }
+
+              /* Бесконечный цикл: этот поток уже привязан к домену IL2CPP, поэтому безопасно дёргать моды отсюда. */
+              while (g_tick_count > 0) {
+                  usleep(100000);
+                  for (int i = 0; i < g_tick_count; i++) g_ticks[i](&g_api);
+              }
 
               (*g_vm)->DetachCurrentThread(g_vm);
               return NULL;
@@ -1977,18 +2045,4 @@ jobs:
           ls "$CLANG"
           mkdir -p app/src/main/assets/mods
           "$CLANG" -shared -fPIC -O2 -Wl,-z,max-page-size=16384 -o app/src/main/assets/libmain_proxy.so native/proxy.c -llog -ldl -landroid
-          "$CLANG" -shared -fPIC -O2 -Wl,-z,max-page-size=16384 -o app/src/main/assets/mods/demo_mod.so native/demo_mod.c
-          ls -l app/src/main/assets app/src/main/assets/mods
-
-      - name: Create signing key
-        run: |
-          echo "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" | base64 -d > app/launcher.p12
-          ls -l app/launcher.p12
-
-      - name: Build
-        run: gradle assembleDebug --no-daemon --stacktrace
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: MyLauncher-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          "$CLANG" -shared -fPIC -O2 -Wl,-z,max-page-size=16384 
