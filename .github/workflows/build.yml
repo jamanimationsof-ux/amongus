@@ -85,7 +85,7 @@ jobs:
 
               <application
                   android:allowBackup="false"
-                  android:label="My Launcher"
+                  android:label="Among Hosters"
                   android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
 
                   <activity
@@ -247,7 +247,7 @@ jobs:
                   }
               }
 
-              /** Дописывает дополнительные файлы (например, assets/mods/*.so) в уже открытый выходной APK. */
+              // Дописывает дополнительные файлы (например, assets/mods с модами) в уже готовый APK.
               private fun appendExtra(dst: File, extraAssets: Map<String, ByteArray>, log: (String) -> Unit) {
                   val tmp = File(dst.parentFile, dst.name + ".tmp")
                   ZipFile(dst).use { zin ->
@@ -1063,7 +1063,7 @@ jobs:
                       orientation = LinearLayout.VERTICAL
                       setPadding(dp(16), dp(24), dp(16), dp(16))
                   }
-                  root.addView(text("My Launcher", 26f))
+                  root.addView(text("Among Hosters", 26f))
                   status = text("", 15f, Color.LTGRAY).apply { setPadding(0, dp(8), 0, dp(12)) }
                   root.addView(status)
 
