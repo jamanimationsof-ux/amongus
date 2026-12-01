@@ -1,0 +1,1994 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Create project files
+        run: |
+          mkdir -p $(dirname app/build.gradle.kts)
+          cat > app/build.gradle.kts <<'EOF_0'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "dev.mylauncher"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "dev.mylauncher"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "0.1"
+              }
+
+              signingConfigs {
+                  create("fixed") {
+                      storeFile = file("launcher.p12")
+                      storePassword = "launcher123"
+                      keyAlias = "launcher"
+                      keyPassword = "launcher123"
+                      storeType = "pkcs12"
+                  }
+              }
+              buildTypes {
+                  getByName("debug") {
+                      signingConfig = signingConfigs.getByName("fixed")
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("com.android.tools.build:apksig:8.5.2")
+              // compileOnly: классы нужны только для компиляции хука.
+              // В APK лаунчера они не попадают, чтобы не плодить второй, несовместимый
+              // набор классов Google рядом с тем, что уже есть внутри игры.
+              compileOnly("com.google.android.gms:play-services-auth:21.2.0")
+          }
+          EOF_0
+          mkdir -p $(dirname app/src/main/AndroidManifest.xml)
+          cat > app/src/main/AndroidManifest.xml <<'EOF_1'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+              <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
+
+              <queries>
+                  <package android:name="com.innersloth.spacemafia" />
+                  <package android:name="dev.mylauncher.amongusmod" />
+              </queries>
+
+              <application
+                  android:allowBackup="false"
+                  android:label="Among Hosters"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <activity android:name=".LogActivity" />
+
+                  <receiver
+                      android:name=".InstallReceiver"
+                      android:exported="false" />
+
+                  <receiver
+                      android:name=".LogReceiver"
+                      android:exported="true" />
+              </application>
+          </manifest>
+          EOF_1
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/ApkPatcher.kt)
+          cat > app/src/main/java/dev/mylauncher/ApkPatcher.kt <<'EOF_2'
+          package dev.mylauncher
+
+          import java.io.BufferedOutputStream
+          import java.io.File
+          import java.io.FileOutputStream
+          import java.io.FilterOutputStream
+          import java.io.OutputStream
+          import java.util.zip.CRC32
+          import java.util.zip.Deflater
+          import java.util.zip.ZipEntry
+          import java.util.zip.ZipFile
+          import java.util.zip.ZipOutputStream
+
+          object ApkPatcher {
+
+              private class Counting(out: OutputStream) : FilterOutputStream(out) {
+                  var count = 0L
+                  override fun write(b: Int) {
+                      out.write(b)
+                      count++
+                  }
+
+                  override fun write(b: ByteArray, off: Int, len: Int) {
+                      out.write(b, off, len)
+                      count += len
+                  }
+              }
+
+              private fun isSignature(name: String): Boolean {
+                  if (!name.startsWith("META-INF/")) return false
+                  return name == "META-INF/MANIFEST.MF" || name.endsWith(".SF") || name.endsWith(".RSA") ||
+                      name.endsWith(".DSA") || name.endsWith(".EC")
+              }
+
+              private fun alignExtra(pos: Long, name: String, align: Long): ByteArray? {
+                  val nameLen = name.toByteArray(Charsets.UTF_8).size
+                  val dataStart = pos + 30 + nameLen
+                  var pad = ((align - (dataStart % align)) % align).toInt()
+                  if (pad == 0) return null
+                  if (pad < 4) pad += align.toInt()
+                  val x = ByteArray(pad)
+                  x[0] = 0x35
+                  x[1] = 0xD9.toByte()
+                  val body = pad - 4
+                  x[2] = (body and 0xFF).toByte()
+                  x[3] = ((body shr 8) and 0xFF).toByte()
+                  return x
+              }
+
+              private fun putBytes(zout: ZipOutputStream, counting: Counting, name: String, data: ByteArray, stored: Boolean) {
+                  val e = ZipEntry(name)
+                  if (stored) {
+                      e.method = ZipEntry.STORED
+                      e.size = data.size.toLong()
+                      e.compressedSize = e.size
+                      val crc = CRC32()
+                      crc.update(data)
+                      e.crc = crc.value
+                      e.extra = alignExtra(counting.count, name, 4)
+                  } else {
+                      e.method = ZipEntry.DEFLATED
+                  }
+                  zout.putNextEntry(e)
+                  zout.write(data)
+                  zout.closeEntry()
+              }
+
+              private fun copyEntry(zin: ZipFile, e: ZipEntry, zout: ZipOutputStream, counting: Counting, newName: String, buf: ByteArray) {
+                  val ne = ZipEntry(newName)
+                  if (e.method == ZipEntry.STORED) {
+                      ne.method = ZipEntry.STORED
+                      ne.size = e.size
+                      ne.compressedSize = e.size
+                      ne.crc = e.crc
+                      val align = if (newName.endsWith(".so")) 16384L else 4L
+                      ne.extra = alignExtra(counting.count, newName, align)
+                  } else {
+                      ne.method = ZipEntry.DEFLATED
+                  }
+                  zout.putNextEntry(ne)
+                  zin.getInputStream(e).use { ins ->
+                      while (true) {
+                          val n = ins.read(buf)
+                          if (n < 0) break
+                          zout.write(buf, 0, n)
+                      }
+                  }
+                  zout.closeEntry()
+              }
+
+              fun patch(
+                  src: File, dst: File, oldPkg: String, newPkg: String,
+                  proxy: ByteArray?, extraAssets: Map<String, ByteArray>? = null, log: (String) -> Unit
+              ) {
+                  var proxyDone = false
+                  ZipFile(src).use { zin ->
+                      val counting = Counting(BufferedOutputStream(FileOutputStream(dst), 1 shl 16))
+                      ZipOutputStream(counting).use { zout ->
+                          zout.setLevel(Deflater.BEST_SPEED)
+                          val buf = ByteArray(1 shl 16)
+                          val entries = zin.entries()
+                          while (entries.hasMoreElements()) {
+                              val e = entries.nextElement()
+                              val name = e.name
+                              if (e.isDirectory || isSignature(name)) continue
+                              when {
+                                  name == "AndroidManifest.xml" -> {
+                                      val data = zin.getInputStream(e).use { it.readBytes() }
+                                      val n = Axml.patch(data, oldPkg, newPkg, log)
+                                      log("manifest: изменено строк $n")
+                                      putBytes(zout, counting, name, data, false)
+                                  }
+                                  name == "resources.arsc" -> {
+                                      val data = zin.getInputStream(e).use { it.readBytes() }
+                                      val ok = Arsc.patch(data, oldPkg, newPkg, log)
+                                      log("resources.arsc: пакет заменён = $ok")
+                                      putBytes(zout, counting, name, data, e.method == ZipEntry.STORED)
+                                  }
+                                  proxy != null && name == "lib/arm64-v8a/libmain.so" -> {
+                                      copyEntry(zin, e, zout, counting, "lib/arm64-v8a/libmain_orig.so", buf)
+                                      putBytes(zout, counting, name, proxy, false)
+                                      proxyDone = true
+                                      log("libmain.so заменён на proxy")
+                                  }
+                                  else -> copyEntry(zin, e, zout, counting, name, buf)
+                              }
+                          }
+                      }
+                  }
+                  if (proxy != null && !proxyDone) log("ВНИМАНИЕ: libmain.so не найден, proxy не внедрён")
+                  if (extraAssets != null && extraAssets.isNotEmpty()) {
+                      log("дописываю дополнительные файлы (" + extraAssets.size + ")...")
+                      appendExtra(dst, extraAssets, log)
+                  }
+              }
+
+              // Дописывает дополнительные файлы (например, assets/mods с модами) в уже готовый APK.
+              private fun appendExtra(dst: File, extraAssets: Map<String, ByteArray>, log: (String) -> Unit) {
+                  val tmp = File(dst.parentFile, dst.name + ".tmp")
+                  ZipFile(dst).use { zin ->
+                      val counting = Counting(BufferedOutputStream(FileOutputStream(tmp), 1 shl 16))
+                      ZipOutputStream(counting).use { zout ->
+                          zout.setLevel(Deflater.BEST_SPEED)
+                          val buf = ByteArray(1 shl 16)
+                          val entries = zin.entries()
+                          while (entries.hasMoreElements()) {
+                              val e = entries.nextElement()
+                              if (e.isDirectory) continue
+                              copyEntry(zin, e, zout, counting, e.name, buf)
+                          }
+                          for ((name, data) in extraAssets) {
+                              putBytes(zout, counting, name, data, false)
+                              log("добавлен файл: $name (" + data.size / 1024 + " КБ)")
+                          }
+                      }
+                  }
+                  dst.delete()
+                  tmp.renameTo(dst)
+              }
+          }
+          EOF_2
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/Arsc.kt)
+          cat > app/src/main/java/dev/mylauncher/Arsc.kt <<'EOF_3'
+          package dev.mylauncher
+
+          /**
+           * Меняет имя пакета приложения (id 0x7f) в resources.arsc.
+           * Поле имени имеет фиксированный размер (128 символов), поэтому длина нового имени не важна.
+           */
+          object Arsc {
+              fun patch(data: ByteArray, oldPkg: String, newPkg: String, log: (String) -> Unit): Boolean {
+                  if (data.size < 12 || Bin.u16(data, 0) != 0x0002) {
+                      log("arsc: неожиданный формат")
+                      return false
+                  }
+                  var off = Bin.u16(data, 2)
+                  var done = false
+                  while (off + 8 <= data.size) {
+                      val type = Bin.u16(data, off)
+                      val size = Bin.u32(data, off + 4)
+                      if (size <= 0) break
+                      if (type == 0x0200) {
+                          val id = Bin.u32(data, off + 8)
+                          val nameOff = off + 12
+                          val sb = StringBuilder()
+                          for (i in 0 until 128) {
+                              val c = Bin.u16(data, nameOff + i * 2)
+                              if (c == 0) break
+                              sb.append(c.toChar())
+                          }
+                          log("arsc: пакет id=0x" + Integer.toHexString(id) + " имя=\"" + sb + "\"")
+                          if (id == 0x7f || sb.toString() == oldPkg) {
+                              for (i in 0 until 256) data[nameOff + i] = 0
+                              val nb = newPkg.toByteArray(Charsets.UTF_16LE)
+                              System.arraycopy(nb, 0, data, nameOff, nb.size)
+                              log("arsc: имя заменено на " + newPkg)
+                              done = true
+                          }
+                      }
+                      off += size
+                  }
+                  return done
+              }
+          }
+          EOF_3
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/Axml.kt)
+          cat > app/src/main/java/dev/mylauncher/Axml.kt <<'EOF_4'
+          package dev.mylauncher
+
+          /**
+           * Правит строковый пул бинарного AndroidManifest.xml прямо на месте.
+           * Новое имя пакета обязано быть той же длины, поэтому размеры в файле не меняются.
+           */
+          object Axml {
+
+              private fun replaceAuthorities(s: String, oldPkg: String, newPkg: String): String? {
+                  var changed = false
+                  val parts = s.split(";").map {
+                      if (it.startsWith(oldPkg)) {
+                          changed = true
+                          newPkg + it.substring(oldPkg.length)
+                      } else {
+                          it
+                      }
+                  }
+                  return if (changed) parts.joinToString(";") else null
+              }
+
+              private fun transform(s: String, oldPkg: String, newPkg: String): String? {
+                  if (s == oldPkg) return newPkg
+                  if (!s.startsWith("$oldPkg.")) return null
+                  val suffix = s.substring(oldPkg.length + 1)
+                  if (suffix.isEmpty()) return null
+                  // Имя класса (CamelCase) не трогаем: классы лежат в dex под старым именем.
+                  val looksLikeClass = suffix[0].isUpperCase() && suffix.any { it.isLowerCase() }
+                  if (looksLikeClass) return null
+                  return "$newPkg.$suffix"
+              }
+
+              fun patch(data: ByteArray, oldPkg: String, newPkg: String, log: (String) -> Unit): Int {
+                  require(oldPkg.length == newPkg.length) { "package names must have equal length" }
+                  if (data.size < 40 || Bin.u16(data, 0) != 0x0003) {
+                      log("manifest: неожиданный формат")
+                      return 0
+                  }
+                  val p = 8
+                  if (Bin.u16(data, p) != 0x0001) {
+                      log("manifest: нет строкового пула")
+                      return 0
+                  }
+                  val poolSize = Bin.u32(data, p + 4)
+                  val hdr = Bin.u16(data, p + 2)
+                  val count = Bin.u32(data, p + 8)
+                  val flags = Bin.u32(data, p + 16)
+                  val strStart = Bin.u32(data, p + 20)
+                  val utf8 = (flags and 0x100) != 0
+
+                  // 1. Расшифровываем все строки пула
+                  val strings = arrayOfNulls<String>(count)
+                  val starts = IntArray(count)
+                  val lens = IntArray(count)
+                  for (i in 0 until count) {
+                      var o = p + strStart + Bin.u32(data, p + hdr + i * 4)
+                      if (utf8) {
+                          val l = data[o].toInt() and 0xFF
+                          o += if ((l and 0x80) != 0) 2 else 1
+                          var bl = data[o].toInt() and 0xFF
+                          if ((bl and 0x80) != 0) {
+                              bl = ((bl and 0x7F) shl 8) or (data[o + 1].toInt() and 0xFF)
+                              o += 2
+                          } else {
+                              o += 1
+                          }
+                          lens[i] = bl
+                          strings[i] = String(data, o, bl, Charsets.UTF_8)
+                      } else {
+                          var l = Bin.u16(data, o)
+                          o += 2
+                          if ((l and 0x8000) != 0) {
+                              l = ((l and 0x7FFF) shl 16) or Bin.u16(data, o)
+                              o += 2
+                          }
+                          lens[i] = l * 2
+                          strings[i] = String(data, o, l * 2, Charsets.UTF_16LE)
+                      }
+                      starts[i] = o
+                  }
+
+                  // 2. Ищем строки, которые используются как значение атрибута "authorities"
+                  val authorityIdx = HashSet<Int>()
+                  var off = p + poolSize
+                  while (off + 16 <= data.size) {
+                      val type = Bin.u16(data, off)
+                      val size = Bin.u32(data, off + 4)
+                      if (size <= 0) break
+                      if (type == 0x0102) {
+                          val attrStart = Bin.u16(data, off + 24)
+                          val attrSize = Bin.u16(data, off + 26)
+                          val attrCount = Bin.u16(data, off + 28)
+                          val abase = off + 16 + attrStart
+                          for (k in 0 until attrCount) {
+                              val a = abase + k * attrSize
+                              val nameIdx = Bin.u32(data, a + 4)
+                              val raw = Bin.u32(data, a + 8)
+                              if (raw in 0 until count && nameIdx in 0 until count && strings[nameIdx] == "authorities") {
+                                  authorityIdx.add(raw)
+                              }
+                          }
+                      }
+                      off += size
+                  }
+                  log("manifest: authorities найдено " + authorityIdx.size)
+
+                  // 3. Заменяем
+                  var changed = 0
+                  for (i in 0 until count) {
+                      val s = strings[i] ?: continue
+                      val n = (if (i in authorityIdx) replaceAuthorities(s, oldPkg, newPkg) else null)
+                          ?: transform(s, oldPkg, newPkg)
+                          ?: continue
+                      val bytes = n.toByteArray(if (utf8) Charsets.UTF_8 else Charsets.UTF_16LE)
+                      if (bytes.size != lens[i]) continue
+                      System.arraycopy(bytes, 0, data, starts[i], bytes.size)
+                      changed++
+                      log("manifest: $s -> $n")
+                  }
+                  return changed
+              }
+          }
+          EOF_4
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/Bin.kt)
+          cat > app/src/main/java/dev/mylauncher/Bin.kt <<'EOF_5'
+          package dev.mylauncher
+
+          object Bin {
+              fun u16(b: ByteArray, o: Int): Int = (b[o].toInt() and 0xFF) or ((b[o + 1].toInt() and 0xFF) shl 8)
+              fun u32(b: ByteArray, o: Int): Int = u16(b, o) or (u16(b, o + 2) shl 16)
+          }
+          EOF_5
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/Clone.kt)
+          cat > app/src/main/java/dev/mylauncher/Clone.kt <<'EOF_6'
+          package dev.mylauncher
+
+          import android.app.PendingIntent
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageInstaller
+          import android.os.Build
+          import java.io.File
+
+          object Clone {
+              const val OLD_PKG = "com.innersloth.spacemafia"
+              const val NEW_PKG = "dev.mylauncher.amongusmod"
+
+              fun isInstalled(ctx: Context): Boolean = try {
+                  ctx.packageManager.getPackageInfo(NEW_PKG, 0)
+                  true
+              } catch (_: Exception) {
+                  false
+              }
+
+              private fun embedPath(lib: ByteArray, path: String): ByteArray? {
+                  val marker = "@@APK_PATH_MARKER@@".toByteArray()
+                  val pb = path.toByteArray()
+                  if (pb.size > 500) return null
+                  outer@ for (i in 0..lib.size - marker.size) {
+                      for (j in marker.indices) {
+                          if (lib[i + j] != marker[j]) continue@outer
+                      }
+                      val out = lib.copyOf()
+                      for (k in marker.indices) out[i + k] = 0
+                      System.arraycopy(pb, 0, out, i, pb.size)
+                      return out
+                  }
+                  return null
+              }
+
+              fun cleanup(ctx: Context) {
+                  File(ctx.filesDir, "clone").deleteRecursively()
+              }
+
+              /** Делает пропатченные и подписанные копии всех APK игры. */
+              fun build(ctx: Context, progress: (String) -> Unit): List<File>? {
+                  fun say(s: String) {
+                      Logger.log(s)
+                      progress(s)
+                  }
+
+                  val ai = try {
+                      ctx.packageManager.getApplicationInfo(OLD_PKG, 0)
+                  } catch (e: Exception) {
+                      say("Among Us не найдена")
+                      return null
+                  }
+                  val sources = ArrayList<String>()
+                  sources.add(ai.sourceDir)
+                  ai.splitSourceDirs?.let { sources.addAll(it) }
+
+                  val proxyRaw = try {
+                      ctx.assets.open("libmain_proxy.so").use { it.readBytes() }
+                  } catch (e: Exception) {
+                      say("Нет proxy-библиотеки в приложении: $e")
+                      return null
+                  }
+                  val proxy = embedPath(proxyRaw, ctx.applicationInfo.sourceDir)
+                  if (proxy == null) {
+                      say("Не удалось вписать путь лаунчера в proxy")
+                      return null
+                  }
+                  Logger.log("Путь лаунчера для хука: " + ctx.applicationInfo.sourceDir)
+
+                  // Пробный мод v1: лежит в assets самого лаунчера, встраиваем его в копию игры.
+                  val demoMod = try {
+                      ctx.assets.open("mods/demo_mod.so").use { it.readBytes() }
+                  } catch (e: Exception) {
+                      say("Нет пробного мода в лаунчере: $e")
+                      null
+                  }
+                  val extraAssets: Map<String, ByteArray>? =
+                      if (demoMod != null) mapOf("assets/mods/demo_mod.so" to demoMod) else null
+
+                  val work = File(ctx.filesDir, "clone")
+                  work.deleteRecursively()
+                  work.mkdirs()
+                  say("Свободно места: " + work.usableSpace / (1024 * 1024) + " МБ")
+
+                  val outputs = ArrayList<File>()
+                  for ((i, path) in sources.withIndex()) {
+                      val src = File(path)
+                      val tmp = File(work, "tmp_" + src.name)
+                      val out = File(work, src.name)
+                      val t0 = System.currentTimeMillis()
+                      say("(" + (i + 1) + "/" + sources.size + ") Патчу " + src.name)
+                      val assetsForThisFile = if (src.name == "base.apk") extraAssets else null
+                      ApkPatcher.patch(
+                          src, tmp, OLD_PKG, NEW_PKG,
+                          proxy = if (src.name.contains("arm64")) proxy else null,
+                          extraAssets = assetsForThisFile
+                      ) { Logger.log("   $it") }
+                      say("(" + (i + 1) + "/" + sources.size + ") Подписываю " + src.name)
+                      Signer.sign(tmp, out)
+                      tmp.delete()
+                      outputs.add(out)
+                      Logger.log("   готово за " + (System.currentTimeMillis() - t0) / 1000 + " c")
+                  }
+                  return outputs
+              }
+
+              /** Отправляет все APK в системный установщик одной сессией. */
+              fun install(ctx: Context, apks: List<File>) {
+                  val installer = ctx.packageManager.packageInstaller
+                  val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+                  params.setAppPackageName(NEW_PKG)
+                  val id = installer.createSession(params)
+                  installer.openSession(id).use { session ->
+                      for (f in apks) {
+                          Logger.log("Загружаю в установщик: " + f.name)
+                          session.openWrite(f.name, 0, f.length()).use { out ->
+                              f.inputStream().use { it.copyTo(out, 1 shl 16) }
+                              session.fsync(out)
+                          }
+                      }
+                      val intent = Intent(ctx, InstallReceiver::class.java)
+                      val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                          (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
+                      val pending = PendingIntent.getBroadcast(ctx, id, intent, flags)
+                      session.commit(pending.intentSender)
+                      Logger.log("Установка отправлена (сессия $id)")
+                  }
+              }
+          }
+          EOF_6
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/Diagnostics.kt)
+          cat > app/src/main/java/dev/mylauncher/Diagnostics.kt <<'EOF_7'
+          package dev.mylauncher
+
+          import android.content.Context
+          import android.os.Build
+          import java.io.File
+          import java.util.zip.ZipFile
+
+          object Diagnostics {
+
+              @Suppress("DEPRECATION")
+              fun run(ctx: Context, store: ModStore) {
+                  Logger.log("== DIAGNOSTICS ==")
+                  Logger.log("Device: " + Build.MANUFACTURER + " " + Build.MODEL)
+                  Logger.log("Android " + Build.VERSION.RELEASE + " (SDK " + Build.VERSION.SDK_INT + ")")
+                  Logger.log("ABIs: " + Build.SUPPORTED_ABIS.joinToString())
+
+                  val pm = ctx.packageManager
+                  val pkg = MainActivity.AMONG_US
+                  try {
+                      val pi = pm.getPackageInfo(pkg, 0)
+                      val code = if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode else pi.versionCode.toLong()
+                      Logger.log("Among Us: " + pi.versionName + " (code " + code + ")")
+
+                      val installer = try {
+                          if (Build.VERSION.SDK_INT >= 30) pm.getInstallSourceInfo(pkg).installingPackageName
+                          else pm.getInstallerPackageName(pkg)
+                      } catch (e: Exception) {
+                          "error: " + e
+                      }
+                      Logger.log("Installer: " + installer)
+
+                      val ai = pi.applicationInfo ?: return
+                      Logger.log("Base APK: " + ai.sourceDir)
+                      val splits = ai.splitSourceDirs
+                      Logger.log("Splits: " + (splits?.size ?: 0))
+                      Logger.log("Native lib dir: " + ai.nativeLibraryDir)
+
+                      logApk(ai.sourceDir)
+                      splits?.forEach { logApk(it) }
+                  } catch (e: Exception) {
+                      Logger.log("Among Us not readable: " + e)
+                  }
+
+                  Logger.log("-- Mods --")
+                  for (m in store.list()) {
+                      logZip(store.path(m.name), m.name)
+                  }
+                  Logger.log("== END ==")
+              }
+
+              private fun logApk(path: String) {
+                  val f = File(path)
+                  Logger.log("APK " + f.name + " " + f.length() / 1024 + " KB")
+                  try {
+                      ZipFile(f).use { z ->
+                          var total = 0
+                          for (e in z.entries()) {
+                              total++
+                              val n = e.name
+                              if (n.endsWith(".so") || n.contains("global-metadata")) {
+                                  Logger.log("   " + n + " " + e.size / 1024 + " KB")
+                              }
+                          }
+                          Logger.log("   entries: " + total)
+                      }
+                  } catch (e: Exception) {
+                      Logger.log("   cannot read: " + e)
+                  }
+              }
+
+              private fun logZip(f: File, name: String) {
+                  try {
+                      ZipFile(f).use { z ->
+                          val names = z.entries().toList().map { it.name }
+                          Logger.log(name + ": " + names.size + " entries")
+                          names.take(40).forEach { Logger.log("   " + it) }
+                          if (names.size > 40) Logger.log("   ...")
+                      }
+                  } catch (e: Exception) {
+                      Logger.log(name + ": not a zip (" + e.javaClass.simpleName + ")")
+                  }
+              }
+          }
+          EOF_7
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/Il2CppProbe.kt)
+          cat > app/src/main/java/dev/mylauncher/Il2CppProbe.kt <<'EOF_8'
+          package dev.mylauncher
+
+          import android.content.Context
+          import java.io.File
+          import java.io.RandomAccessFile
+          import java.util.zip.ZipFile
+
+          /**
+           * Проверяет, экспортирует ли libil2cpp.so установленной игры стандартный Си-API il2cpp_*.
+           * Если да, наш загрузчик модов сможет искать классы/поля игры по имени в рантайме,
+           * не разбирая вручную формат global-metadata.dat.
+           */
+          object Il2CppProbe {
+
+              private fun u16(f: RandomAccessFile, off: Long): Int {
+                  f.seek(off)
+                  val b = ByteArray(2)
+                  f.readFully(b)
+                  return (b[0].toInt() and 0xFF) or ((b[1].toInt() and 0xFF) shl 8)
+              }
+
+              private fun u32(f: RandomAccessFile, off: Long): Long {
+                  f.seek(off)
+                  val b = ByteArray(4)
+                  f.readFully(b)
+                  return (b[0].toLong() and 0xFF) or ((b[1].toLong() and 0xFF) shl 8) or
+                      ((b[2].toLong() and 0xFF) shl 16) or ((b[3].toLong() and 0xFF) shl 24)
+              }
+
+              private fun u64(f: RandomAccessFile, off: Long): Long {
+                  f.seek(off)
+                  val b = ByteArray(8)
+                  f.readFully(b)
+                  var v = 0L
+                  for (i in 7 downTo 0) v = (v shl 8) or (b[i].toLong() and 0xFF)
+                  return v
+              }
+
+              private fun cstr(f: RandomAccessFile, off: Long, maxLen: Int = 256): String {
+                  f.seek(off)
+                  val buf = ByteArray(maxLen)
+                  val n = f.read(buf)
+                  var end = 0
+                  while (end < n && buf[end].toInt() != 0) end++
+                  return String(buf, 0, end, Charsets.US_ASCII)
+              }
+
+              fun run(ctx: Context, progress: (String) -> Unit) {
+                  fun say(s: String) {
+                      Logger.log(s)
+                      progress(s)
+                  }
+
+                  say("== IL2CPP PROBE ==")
+                  val ai = try {
+                      ctx.packageManager.getApplicationInfo(Clone.OLD_PKG, 0)
+                  } catch (e: Exception) {
+                      say("Among Us не найдена: $e")
+                      return
+                  }
+                  val splitPath = ai.splitSourceDirs?.firstOrNull { it.contains("arm64") }
+                  if (splitPath == null) {
+                      say("Не найден APK с arm64-библиотеками")
+                      return
+                  }
+
+                  val tmp = File(ctx.filesDir, "probe_libil2cpp.so")
+                  try {
+                      say("Извлекаю libil2cpp.so из " + File(splitPath).name + "...")
+                      ZipFile(File(splitPath)).use { zip ->
+                          val entry = zip.getEntry("lib/arm64-v8a/libil2cpp.so")
+                              ?: run { say("libil2cpp.so не найден внутри APK"); return }
+                          tmp.outputStream().use { out ->
+                              zip.getInputStream(entry).use { it.copyTo(out, 1 shl 16) }
+                          }
+                      }
+                      say("Извлечено, размер " + tmp.length() / 1024 / 1024 + " МБ. Разбираю заголовок ELF...")
+
+                      RandomAccessFile(tmp, "r").use { f ->
+                          val magic = ByteArray(4)
+                          f.seek(0)
+                          f.readFully(magic)
+                          if (magic[0].toInt() != 0x7F || magic[1].toInt().toChar() != 'E') {
+                              say("Это не ELF-файл")
+                              return
+                          }
+                          val is64 = f.run { seek(4); read() } == 2
+                          if (!is64) {
+                              say("Файл не 64-битный, разбор не поддержан")
+                              return
+                          }
+                          val shoff = u64(f, 40)
+                          val shentsize = u16(f, 58)
+                          val shnum = u16(f, 60)
+                          val shstrndx = u16(f, 62)
+                          say("Секций: $shnum")
+
+                          // Адрес строковой таблицы имён секций
+                          val shstrOff = u64(f, shoff + shstrndx * shentsize + 24)
+
+                          var dynsymOff = -1L; var dynsymSize = -1L; var dynsymLink = -1
+                          for (i in 0 until shnum) {
+                              val base = shoff + i.toLong() * shentsize
+                              val nameOff = u32(f, base)
+                              val name = cstr(f, shstrOff + nameOff, 64)
+                              val type = u32(f, base + 4)
+                              if (name == ".dynsym" && type == 11L) {
+                                  dynsymOff = u64(f, base + 24)
+                                  dynsymSize = u64(f, base + 32)
+                                  dynsymLink = u32(f, base + 40).toInt()
+                              }
+                          }
+                          if (dynsymOff < 0) {
+                              say("Секция .dynsym не найдена: функции не экспортируются динамически")
+                              return
+                          }
+                          val dynstrBase = shoff + dynsymLink.toLong() * shentsize
+                          val dynstrOff = u64(f, dynstrBase + 24)
+
+                          val entrySize = 24L
+                          val count = dynsymSize / entrySize
+                          say("Символов в .dynsym: $count. Ищу функции il2cpp_*...")
+
+                          var il2cppCount = 0
+                          val keyFuncs = linkedSetOf(
+                              "il2cpp_domain_get", "il2cpp_domain_get_assemblies", "il2cpp_assembly_get_image",
+                              "il2cpp_image_get_class_count", "il2cpp_image_get_class", "il2cpp_class_get_name",
+                              "il2cpp_class_from_name", "il2cpp_class_get_field_from_name", "il2cpp_field_get_offset",
+                              "il2cpp_field_get_name", "il2cpp_class_get_fields", "il2cpp_class_get_methods",
+                              "il2cpp_method_get_name", "il2cpp_runtime_invoke", "il2cpp_thread_attach",
+                              "il2cpp_object_new", "il2cpp_class_get_method_from_name"
+                          )
+                          val found = HashSet<String>()
+
+                          for (i in 0 until count) {
+                              val entryOff = dynsymOff + i * entrySize
+                              val nameIdx = u32(f, entryOff)
+                              if (nameIdx == 0L) continue
+                              val name = cstr(f, dynstrOff + nameIdx, 128)
+                              if (name.startsWith("il2cpp_")) {
+                                  il2cppCount++
+                                  if (name in keyFuncs) found.add(name)
+                              }
+                          }
+
+                          say("Всего экспортировано символов il2cpp_*: $il2cppCount")
+                          say("Из ключевых найдено: " + found.size + " / " + keyFuncs.size)
+                          for (k in keyFuncs) {
+                              say("  " + (if (k in found) "[есть] " else "[нет]  ") + k)
+                          }
+                          if (il2cppCount > 0 && found.size >= keyFuncs.size - 2) {
+                              say("ВЫВОД: API доступен, можно строить загрузчик модов через il2cpp_* функции")
+                          } else if (il2cppCount > 0) {
+                              say("ВЫВОД: часть API есть, но не все нужные функции. Нужно смотреть подробнее")
+                          } else {
+                              say("ВЫВОД: динамических il2cpp_* символов нет, нужен другой подход")
+                          }
+                      }
+                  } catch (e: Exception) {
+                      say("Ошибка: " + e)
+                  } finally {
+                      tmp.delete()
+                      say("== IL2CPP PROBE END ==")
+                  }
+              }
+          }
+          EOF_8
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/InstallReceiver.kt)
+          cat > app/src/main/java/dev/mylauncher/InstallReceiver.kt <<'EOF_9'
+          package dev.mylauncher
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageInstaller
+
+          class InstallReceiver : BroadcastReceiver() {
+              @Suppress("DEPRECATION")
+              override fun onReceive(ctx: Context, intent: Intent) {
+                  Logger.init(ctx)
+                  val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, -1)
+                  val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
+                  when (status) {
+                      PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                          val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+                          if (confirm != null) {
+                              confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                              ctx.startActivity(confirm)
+                              Logger.log("Ждём подтверждения установки от пользователя")
+                          }
+                      }
+                      PackageInstaller.STATUS_SUCCESS -> Logger.log("INSTALL OK: копия установлена")
+                      else -> Logger.log("INSTALL FAILED status=$status: $msg")
+                  }
+              }
+          }
+          EOF_9
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/Keys.kt)
+          cat > app/src/main/java/dev/mylauncher/Keys.kt <<'EOF_10'
+          package dev.mylauncher
+
+          // Ключ подписи для копии игры (генерируется один раз, только для этого проекта).
+          object Keys {
+              const val PRIVATE_PKCS8 = "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCRfG/Gc0y6MS123U925zSZqgRnunjE2IghVQbhPAOIjE7H+eIhiElu5SryOtFtySeeOQe/j42g9T8IcdOEtVioylmHJu2tTEWfx0cqPCeArXXBZrFEDf8kj/KbcivnuNSAYkpcNBN/xXW2cqlxp/dCR+B8Gwhjr718FaGYaaZ85XbGUCPs5RNZaq1y8L5MJEMmKmveTfuoF3PWtS+dEQs2l+GBMVrh89nDPx/4afj3E182gGXVHD3Jj+bFUqYTZ6zmRAyX6IAyhv9v2rq5f0S4neGEW/9uOzo6iLtyXOH82qTVZEpe2LAlrjDAalTDkQGICT6yFtJv85RN/Zf7XjoZAgMBAAECggEABMg7aTO+UbHls3dRRHCBRjE4/EZzORgSbXMzr3oRdjyBS9vpPb6AdACltPR9R2eg72VsFEdiosNz0OR1g/JtNP1u58ritv/IwBiOBcqYQhoM+aKwubK7y+kV91uq4jf2UoCWUQDaEc14cdsM3qktimjZJD1688IvbzzwNxWt88yPR3fgYkJeHtkL0Wi82mdGTPV0oI8tGvWqPk6LjflR0CwqtgvL175PrjXhdzJiMeJCC+fgLswLu3actNxBEZETs/GEY8zTGyEuomy7jDZf5kYE22f8mPY4iy8elQhGTGhEISlm6+udDsx/k4xl79epbp4rMBm9HJhJstDNI4iyKQKBgQDH3++e4txRbBRa1MTLW/dId6rV6e+wrCfpWQX+AidZALAYvC6jCZ2Of54ah+8MqU4pVuS4Nj9UMDQwIRP5zpd38Xo824y6yefksujWpU+DQGof+f1Y61lHTob9TM2qvMPkSmRNkyTMKPxVrWrn4K60q80s09TevWKesTq6LJxXfQKBgQC6VsCxd9FrWIifNqh+JbJOj6nqWAt8jGRmv/gxaob8KXbAE+IpXQ0QyztEe0lqONoo0wvOpSjarxcFxfCSVS2zDFNpDpfymyb/NvJaQpfTl26XFzfq7MmuGejMPqsCgfNkzzvnwdof6q8uBnanhUeeUtsUX8xqAJyNuDzs/vLHzQKBgFlmFyZo8ARXJC+QVUlkJBG8vKObVAMgrWVY1S5Mxk6v2RPnL7Dqvxcai5vwSwLNw1EINZsTYHYGbYFNekLUnbkfP/5ycNqnLlqDj1Nac1sQd6c/yIp6Ed+sBwLK1H7WmYPFpmFwPBg5CMxFmbiHLX1QDqBLSz4pVTAHs23MQE19AoGBAKe7ia72TROU2T6AJAGRi0S+e1QQNx7A/WukaBSLcMCxzkwuWcmkEivI1Sva0oYEcRSIjTtRXkoji9TNjbUbaYyfjsGluk9PLDZVzqhDA4oa6RimdNZKmWzXs7+Otb8HHQHkrWb8D43lYhVLCinXhlVU/hID/ex5anMDogwvnnkNAoGBAJWDQL+Au+BA+aTtU9/+Dd7DcSi1E41X90ENxZKJFrHBo2eOnUEY469DdM8+ZugvxDjYi5ucuhVE+0uD0BqGcJOSdscUNZJqIJ8yZrKTmyI2nH3uJuLUKiV42iTnEsFNhfv4bk7oC471elDgIQBT78wTCOOZqL32JosBnBRz/UwI"
+              const val CERT_X509 = "MIIDQzCCAiugAwIBAgIUJtl3xEfHRTyz5ohrxe92wDcNOaswDQYJKoZIhvcNAQELBQAwMDEZMBcGA1UEAwwQTXlMYXVuY2hlciBDbG9uZTETMBEGA1UECgwKTXlMYXVuY2hlcjAgFw0yNjExMjkxMTEyMzlaGA8yMDc2MTExNjExMTIzOVowMDEZMBcGA1UEAwwQTXlMYXVuY2hlciBDbG9uZTETMBEGA1UECgwKTXlMYXVuY2hlcjCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAJF8b8ZzTLoxLXbdT3bnNJmqBGe6eMTYiCFVBuE8A4iMTsf54iGISW7lKvI60W3JJ545B7+PjaD1Pwhx04S1WKjKWYcm7a1MRZ/HRyo8J4CtdcFmsUQN/ySP8ptyK+e41IBiSlw0E3/FdbZyqXGn90JH4HwbCGOvvXwVoZhppnzldsZQI+zlE1lqrXLwvkwkQyYqa95N+6gXc9a1L50RCzaX4YExWuHz2cM/H/hp+PcTXzaAZdUcPcmP5sVSphNnrOZEDJfogDKG/2/aurl/RLid4YRb/247OjqIu3Jc4fzapNVkSl7YsCWuMMBqVMORAYgJPrIW0m/zlE39l/teOhkCAwEAAaNTMFEwHQYDVR0OBBYEFALRj2To1hk85BR920v557tsF8RZMB8GA1UdIwQYMBaAFALRj2To1hk85BR920v557tsF8RZMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEBAAA4mihVm18OMlZfAHccIv6aQ3CjMwf4DeRCov7jkEaW7ikH40wS6RmEDXM2xfLZ9zjp9bTzzrEVrLWnKTr/E7grOcNxFz3x9xbMJJpexdeR0lBvzO4YxTxyFRlVoPdu1ddcPjfjgnEGDicVigSRRkZN6+gXlfRJL1PQ/oCXJkwTZrOTbLcdc84j02xqW9rVJhG9BSv/JZxLJrA44JIVRMHUciSLFkXqWzmtNKiUfi4dfPTE1nNW8i1rMbVXjPjKUHYhxQ5EQe6BnVMJO05hVrTsi7eevdPC0GJb5IE1u0TfqhEznsGEEC+/eLKWM0zwEUQ50exlce9nnjViUCrVfrw="
+          }
+          EOF_10
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/LogActivity.kt)
+          cat > app/src/main/java/dev/mylauncher/LogActivity.kt <<'EOF_11'
+          package dev.mylauncher
+
+          import android.app.Activity
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.content.Context
+          import android.graphics.Color
+          import android.os.Bundle
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class LogActivity : Activity() {
+
+              private lateinit var logView: TextView
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  Logger.init(this)
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(Color.parseColor("#121212"))
+                      setPadding(dp(12), dp(24), dp(12), dp(12))
+                  }
+
+                  val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  bar.addView(Button(this).apply {
+                      text = "Копировать"
+                      setOnClickListener {
+                          val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                          cm.setPrimaryClip(ClipData.newPlainText("log", Logger.read()))
+                          Toast.makeText(this@LogActivity, "Скопировано", Toast.LENGTH_SHORT).show()
+                      }
+                  }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  bar.addView(Button(this).apply {
+                      text = "Очистить"
+                      setOnClickListener {
+                          Logger.clear()
+                          logView.text = ""
+                      }
+                  }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  root.addView(bar)
+
+                  logView = TextView(this).apply {
+                      setTextColor(Color.parseColor("#B0FFB0"))
+                      textSize = 12f
+                      setTextIsSelectable(true)
+                      text = Logger.read()
+                  }
+                  val scroll = ScrollView(this)
+                  scroll.addView(logView)
+                  root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+                  setContentView(root)
+              }
+          }
+          EOF_11
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/LogReceiver.kt)
+          cat > app/src/main/java/dev/mylauncher/LogReceiver.kt <<'EOF_12'
+          package dev.mylauncher
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+
+          /** Принимает сообщения от кода, запущенного внутри игры. */
+          class LogReceiver : BroadcastReceiver() {
+              override fun onReceive(ctx: Context, intent: Intent) {
+                  Logger.init(ctx)
+                  val msg = intent.getStringExtra("msg") ?: return
+                  Logger.log("[ИГРА] $msg")
+              }
+          }
+          EOF_12
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/Logger.kt)
+          cat > app/src/main/java/dev/mylauncher/Logger.kt <<'EOF_13'
+          package dev.mylauncher
+
+          import android.content.Context
+          import java.io.File
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          object Logger {
+              private var file: File? = null
+
+              fun init(ctx: Context) {
+                  if (file != null) return
+                  file = File(ctx.filesDir, "launcher.log")
+                  val previous = Thread.getDefaultUncaughtExceptionHandler()
+                  Thread.setDefaultUncaughtExceptionHandler { t, e ->
+                      log("CRASH: " + android.util.Log.getStackTraceString(e))
+                      previous?.uncaughtException(t, e)
+                  }
+                  log("--- launcher started ---")
+              }
+
+              @Synchronized
+              fun log(msg: String) {
+                  val f = file ?: return
+                  try {
+                      if (f.length() > 200_000) f.writeText("")
+                      val time = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+                      f.appendText("$time $msg\n")
+                  } catch (_: Exception) {
+                  }
+              }
+
+              fun read(): String = try {
+                  file?.readText() ?: ""
+              } catch (_: Exception) {
+                  ""
+              }
+
+              fun clear() {
+                  try {
+                      file?.writeText("")
+                  } catch (_: Exception) {
+                  }
+              }
+          }
+          EOF_13
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/MainActivity.kt)
+          cat > app/src/main/java/dev/mylauncher/MainActivity.kt <<'EOF_14'
+          package dev.mylauncher
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.net.Uri
+          import android.provider.Settings
+          import android.view.WindowManager
+          import android.graphics.Color
+          import android.os.Bundle
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.Switch
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+
+              companion object {
+                  const val AMONG_US = "com.innersloth.spacemafia"
+                  const val REQ_PICK = 1001
+              }
+
+              private lateinit var store: ModStore
+              private lateinit var status: TextView
+              private lateinit var modsBox: LinearLayout
+              private lateinit var cloneStatus: TextView
+              @Volatile private var busy = false
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun text(s: String, size: Float, color: Int = Color.WHITE) = TextView(this).apply {
+                  text = s
+                  textSize = size
+                  setTextColor(color)
+              }
+
+              private fun button(s: String, onClick: () -> Unit) = Button(this).apply {
+                  text = s
+                  setOnClickListener { onClick() }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  Logger.init(this)
+                  store = ModStore(this)
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(16), dp(24), dp(16), dp(16))
+                  }
+                  root.addView(text("Among Hosters", 26f))
+                  status = text("", 15f, Color.LTGRAY).apply { setPadding(0, dp(8), 0, dp(12)) }
+                  root.addView(status)
+
+                  root.addView(button("Запустить Among Us") { launchGame() })
+                  root.addView(button("Добавить мод (файл)") { pickMod() })
+                  root.addView(button("Проверить IL2CPP API") {
+                      Thread {
+                          Il2CppProbe.run(this) { }
+                          runOnUiThread { Toast.makeText(this, "Готово, смотри лог", Toast.LENGTH_SHORT).show() }
+                      }.start()
+                  })
+                  root.addView(button("Диагностика") {
+                      Thread {
+                          Diagnostics.run(this, store)
+                          runOnUiThread { Toast.makeText(this, "Готово, смотри лог", Toast.LENGTH_SHORT).show() }
+                      }.start()
+                  })
+
+                  root.addView(text("Модная копия игры", 18f).apply { setPadding(0, dp(16), 0, dp(4)) })
+                  cloneStatus = text("", 14f, Color.LTGRAY)
+                  root.addView(cloneStatus)
+                  root.addView(button("Создать / обновить копию") { startClone() })
+                  root.addView(button("Запустить копию") { launchClone() })
+                  root.addView(button("Удалить копию") { removeClone() })
+
+                  root.addView(text("Моды", 18f).apply { setPadding(0, dp(16), 0, dp(4)) })
+                  modsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  root.addView(modsBox)
+
+                  root.addView(button("Показать лог") {
+                      startActivity(Intent(this, LogActivity::class.java))
+                  }.apply { (this as Button).setPadding(dp(8), dp(8), dp(8), dp(8)) })
+
+                  val scroll = ScrollView(this).apply {
+                      setBackgroundColor(Color.parseColor("#121212"))
+                      addView(root, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                  }
+                  setContentView(scroll)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refresh()
+              }
+
+              private fun refresh() {
+                  val ver = try {
+                      packageManager.getPackageInfo(AMONG_US, 0).versionName
+                  } catch (_: Exception) {
+                      null
+                  }
+                  status.text = if (ver != null) "Among Us найдена, версия $ver" else "Among Us не найдена на этом устройстве"
+
+                  if (!busy) {
+                      cloneStatus.text = if (Clone.isInstalled(this)) "Копия установлена" else "Копия не установлена"
+                  }
+
+                  modsBox.removeAllViews()
+                  val mods = store.list()
+                  if (mods.isEmpty()) {
+                      modsBox.addView(text("Модов пока нет", 14f, Color.GRAY))
+                  }
+                  for (m in mods) {
+                      val row = LinearLayout(this).apply {
+                          orientation = LinearLayout.HORIZONTAL
+                          setPadding(0, dp(4), 0, dp(4))
+                      }
+                      val sw = Switch(this).apply {
+                          text = m.name + " (" + m.sizeKb + " КБ)"
+                          setTextColor(Color.WHITE)
+                          isChecked = m.enabled
+                          setOnCheckedChangeListener { _, checked -> store.setEnabled(m.name, checked) }
+                      }
+                      row.addView(sw, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                      row.addView(Button(this).apply {
+                          text = "Удалить"
+                          setOnClickListener {
+                              store.delete(m.name)
+                              refresh()
+                          }
+                      })
+                      modsBox.addView(row)
+                  }
+              }
+
+              private fun launchGame() {
+                  val intent = packageManager.getLaunchIntentForPackage(AMONG_US)
+                  if (intent == null) {
+                      Toast.makeText(this, "Among Us не установлена", Toast.LENGTH_LONG).show()
+                      Logger.log("Launch failed: Among Us not installed")
+                  } else {
+                      Logger.log("Launching Among Us")
+                      startActivity(intent)
+                  }
+              }
+
+              private fun pickMod() {
+                  val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                      addCategory(Intent.CATEGORY_OPENABLE)
+                      type = "*/*"
+                  }
+                  @Suppress("DEPRECATION")
+                  startActivityForResult(i, REQ_PICK)
+              }
+
+              @Suppress("DEPRECATION")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode != REQ_PICK || resultCode != RESULT_OK) return
+                  val uri = data?.data ?: return
+                  Thread {
+                      try {
+                          val name = store.import(uri)
+                          runOnUiThread {
+                              Toast.makeText(this, "Добавлено: $name", Toast.LENGTH_SHORT).show()
+                              refresh()
+                          }
+                      } catch (e: Exception) {
+                          Logger.log("Import error: " + e)
+                          runOnUiThread { Toast.makeText(this, "Ошибка импорта, см. лог", Toast.LENGTH_LONG).show() }
+                      }
+                  }.start()
+              }
+
+              private fun startClone() {
+                  if (busy) return
+                  if (!packageManager.canRequestPackageInstalls()) {
+                      Toast.makeText(this, "Разреши установку приложений из этого источника и вернись", Toast.LENGTH_LONG).show()
+                      startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+                      return
+                  }
+                  busy = true
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  Logger.log("== CLONE START ==")
+                  Thread {
+                      try {
+                          val files = Clone.build(this) { msg -> runOnUiThread { cloneStatus.text = msg } }
+                          if (files != null) {
+                              runOnUiThread { cloneStatus.text = "Отправляю в установщик..." }
+                              Clone.install(this, files)
+                              runOnUiThread { cloneStatus.text = "Подтверди установку в системном окне" }
+                          }
+                      } catch (e: Throwable) {
+                          Logger.log("CLONE ERROR: " + android.util.Log.getStackTraceString(e))
+                          runOnUiThread { cloneStatus.text = "Ошибка, смотри лог" }
+                      } finally {
+                          Clone.cleanup(this)
+                          busy = false
+                          runOnUiThread { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+                      }
+                  }.start()
+              }
+
+              private fun launchClone() {
+                  val intent = packageManager.getLaunchIntentForPackage(Clone.NEW_PKG)
+                  if (intent == null) {
+                      Toast.makeText(this, "Копия не установлена", Toast.LENGTH_LONG).show()
+                  } else {
+                      Logger.log("Launching clone")
+                      startActivity(intent)
+                  }
+              }
+
+              private fun removeClone() {
+                  startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:" + Clone.NEW_PKG)))
+              }
+          }
+          EOF_14
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/ModStore.kt)
+          cat > app/src/main/java/dev/mylauncher/ModStore.kt <<'EOF_15'
+          package dev.mylauncher
+
+          import android.content.Context
+          import android.net.Uri
+          import android.provider.OpenableColumns
+          import java.io.File
+
+          data class Mod(val name: String, val sizeKb: Long, val enabled: Boolean)
+
+          class ModStore(private val ctx: Context) {
+              private val dir = File(ctx.filesDir, "mods").apply { mkdirs() }
+              private val prefs = ctx.getSharedPreferences("mods", Context.MODE_PRIVATE)
+
+              private fun disabledSet(): MutableSet<String> =
+                  HashSet(prefs.getStringSet("disabled", emptySet()) ?: emptySet())
+
+              fun path(name: String): File = File(dir, name)
+
+              fun list(): List<Mod> {
+                  val off = disabledSet()
+                  return dir.listFiles()
+                      ?.filter { it.isFile }
+                      ?.sortedBy { it.name.lowercase() }
+                      ?.map { Mod(it.name, it.length() / 1024, it.name !in off) }
+                      ?: emptyList()
+              }
+
+              fun import(uri: Uri): String {
+                  val raw = ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                      ?.use { if (it.moveToFirst()) it.getString(0) else null }
+                      ?: "mod_" + System.currentTimeMillis()
+                  val name = raw.replace(Regex("[^A-Za-z0-9._ -]"), "_")
+                  val target = File(dir, name)
+                  ctx.contentResolver.openInputStream(uri)?.use { input ->
+                      target.outputStream().use { output -> input.copyTo(output) }
+                  } ?: throw IllegalStateException("Cannot open file")
+                  Logger.log("Mod imported: $name (" + target.length() / 1024 + " KB)")
+                  return name
+              }
+
+              fun setEnabled(name: String, enabled: Boolean) {
+                  val set = disabledSet()
+                  if (enabled) set.remove(name) else set.add(name)
+                  prefs.edit().putStringSet("disabled", set).apply()
+                  Logger.log("Mod " + name + (if (enabled) " enabled" else " disabled"))
+              }
+
+              fun delete(name: String) {
+                  File(dir, name).delete()
+                  val set = disabledSet()
+                  set.remove(name)
+                  prefs.edit().putStringSet("disabled", set).apply()
+                  Logger.log("Mod deleted: $name")
+              }
+          }
+          EOF_15
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/Signer.kt)
+          cat > app/src/main/java/dev/mylauncher/Signer.kt <<'EOF_16'
+          package dev.mylauncher
+
+          import android.util.Base64
+          import com.android.apksig.ApkSigner
+          import java.io.ByteArrayInputStream
+          import java.io.File
+          import java.security.KeyFactory
+          import java.security.cert.CertificateFactory
+          import java.security.cert.X509Certificate
+          import java.security.spec.PKCS8EncodedKeySpec
+
+          object Signer {
+              fun sign(input: File, output: File) {
+                  val key = KeyFactory.getInstance("RSA")
+                      .generatePrivate(PKCS8EncodedKeySpec(Base64.decode(Keys.PRIVATE_PKCS8, Base64.DEFAULT)))
+                  val cert = CertificateFactory.getInstance("X.509")
+                      .generateCertificate(ByteArrayInputStream(Base64.decode(Keys.CERT_X509, Base64.DEFAULT))) as X509Certificate
+                  val config = ApkSigner.SignerConfig.Builder("launcher", key, listOf(cert)).build()
+                  ApkSigner.Builder(listOf(config))
+                      .setInputApk(input)
+                      .setOutputApk(output)
+                      .setMinSdkVersion(24)
+                      .setV1SigningEnabled(false)
+                      .setV2SigningEnabled(true)
+                      .setV3SigningEnabled(true)
+                      .build()
+                      .sign()
+              }
+          }
+          EOF_16
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/hook/GameHook.java)
+          cat > app/src/main/java/dev/mylauncher/hook/GameHook.java <<'EOF_17'
+          package dev.mylauncher.hook;
+
+          import android.app.Activity;
+          import android.app.Application;
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.util.Log;
+
+          import com.google.android.gms.auth.api.signin.GoogleSignIn;
+          import com.google.android.gms.auth.api.signin.GoogleSignInAccount;
+          import com.google.android.gms.auth.api.signin.GoogleSignInClient;
+          import com.google.android.gms.auth.api.signin.GoogleSignInOptions;
+          import com.google.android.gms.common.api.ApiException;
+          import com.google.android.gms.tasks.OnCompleteListener;
+          import com.google.android.gms.tasks.Task;
+
+          /**
+           * Этот класс загружается ВНУТРИ игры (из APK лаунчера) и шлёт отчёты в лог лаунчера.
+           * Диагностика Google Sign-In: мы ничего не подменяем и не обходим, только спрашиваем
+           * у официального GoogleSignIn-SDK его собственное состояние и код ошибки, если он есть.
+           */
+          public final class GameHook {
+              private static Application app;
+              private static volatile boolean pendingCheck = false;
+
+              public static void init(Application application) {
+                  app = application;
+                  send("hook загружен в " + application.getPackageName() + ", pid " + android.os.Process.myPid());
+
+                  final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+                  Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+                      @Override
+                      public void uncaughtException(Thread t, Throwable e) {
+                          String s = Log.getStackTraceString(e);
+                          if (s.length() > 6000) s = s.substring(0, 6000);
+                          send("JAVA CRASH в потоке " + t.getName() + ":\n" + s);
+                          try { Thread.sleep(400); } catch (InterruptedException ignored) { }
+                          if (prev != null) prev.uncaughtException(t, e);
+                      }
+                  });
+
+                  application.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
+                      public void onActivityCreated(Activity a, Bundle b) {
+                          send("activity created: " + a.getClass().getName());
+                      }
+                      public void onActivityStarted(Activity a) { }
+
+                      public void onActivityResumed(final Activity a) {
+                          send("activity resumed: " + a.getClass().getName());
+                          if (pendingCheck) {
+                              pendingCheck = false;
+                              // Даём игре долю секунды обработать результат входа первой.
+                              a.getWindow().getDecorView().postDelayed(new Runnable() {
+                                  public void run() { checkGoogleSignIn(a); }
+                              }, 700);
+                          }
+                      }
+
+                      public void onActivityPaused(Activity a) { }
+                      public void onActivityStopped(Activity a) { }
+                      public void onActivitySaveInstanceState(Activity a, Bundle b) { }
+
+                      public void onActivityDestroyed(Activity a) {
+                          String name = a.getClass().getName();
+                          send("activity destroyed: " + name);
+                          if (name.contains("SignInHubActivity") || name.contains("GoogleSignIn")) {
+                              pendingCheck = true;
+                          }
+                      }
+                  });
+              }
+
+              /** Спрашивает у официального GoogleSignIn-SDK его текущее состояние и, если есть, код ошибки. */
+              private static void checkGoogleSignIn(Activity activity) {
+                  send("== GOOGLE SIGN-IN CHECK ==");
+                  try {
+                      GoogleSignInAccount last = GoogleSignIn.getLastSignedInAccount(activity);
+                      if (last != null) {
+                          send("getLastSignedInAccount: ЕСТЬ аккаунт, email=" + last.getEmail() + ", id=" + last.getId());
+                      } else {
+                          send("getLastSignedInAccount: null (вход не завершён)");
+                      }
+                  } catch (Throwable e) {
+                      send("getLastSignedInAccount упал: " + e);
+                  }
+
+                  try {
+                      GoogleSignInOptions opts = new GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN).build();
+                      GoogleSignInClient client = GoogleSignIn.getClient(activity, opts);
+                      client.silentSignIn().addOnCompleteListener(new OnCompleteListener<GoogleSignInAccount>() {
+                          @Override
+                          public void onComplete(Task<GoogleSignInAccount> task) {
+                              if (task.isSuccessful()) {
+                                  GoogleSignInAccount acc = task.getResult();
+                                  send("silentSignIn: УСПЕХ, email=" + (acc != null ? acc.getEmail() : "null"));
+                              } else {
+                                  Exception e = task.getException();
+                                  if (e instanceof ApiException) {
+                                      int code = ((ApiException) e).getStatusCode();
+                                      send("silentSignIn: ОШИБКА statusCode=" + code
+                                          + " (" + com.google.android.gms.common.api.CommonStatusCodes.getStatusCodeString(code) + ")");
+                                  } else {
+                                      send("silentSignIn: ошибка без кода: " + e);
+                                  }
+                              }
+                              send("== GOOGLE SIGN-IN CHECK END ==");
+                          }
+                      });
+                  } catch (Throwable e) {
+                      send("silentSignIn вызов упал: " + e);
+                      send("== GOOGLE SIGN-IN CHECK END ==");
+                  }
+              }
+
+              public static void send(String msg) {
+                  try {
+                      Intent i = new Intent("dev.mylauncher.GAME_LOG");
+                      i.setClassName("dev.mylauncher", "dev.mylauncher.LogReceiver");
+                      i.putExtra("msg", msg);
+                      app.sendBroadcast(i);
+                  } catch (Throwable ignored) {
+                  }
+              }
+          }
+          EOF_17
+          mkdir -p $(dirname build.gradle.kts)
+          cat > build.gradle.kts <<'EOF_18'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_18
+          mkdir -p $(dirname gradle.properties)
+          cat > gradle.properties <<'EOF_19'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF_19
+          mkdir -p $(dirname native/demo_mod.c)
+          cat > native/demo_mod.c <<'EOF_20'
+          /*
+           * Пробный мод v1. Показывает, как устроен интерфейс между нашим загрузчиком и модом.
+           * Любой мод v1 — это .so-библиотека с одной обязательной функцией mylauncher_mod_init.
+           */
+          #include <stdio.h>
+
+          typedef void (*mlapi_log_fn)(const char *msg);
+          typedef const void *(*mlapi_find_class_fn)(const char *ns, const char *name);
+          typedef const void *(*mlapi_find_field_fn)(const void *klass, const char *name);
+          typedef int (*mlapi_field_offset_fn)(const void *field);
+
+          typedef struct {
+              int version;
+              mlapi_log_fn log;
+              mlapi_find_class_fn find_class;
+              mlapi_find_field_fn find_field;
+              mlapi_field_offset_fn field_offset;
+          } MlApi;
+
+          /* Пробует найти поле по одному из нескольких возможных имён и сообщает, что нашлось. */
+          static void try_field(const MlApi *api, const char *className, const void *klass, const char *fieldName) {
+              if (klass == 0) return;
+              const void *field = api->find_field(klass, fieldName);
+              char buf[200];
+              if (field != 0) {
+                  int off = api->field_offset(field);
+                  sprintf(buf, "  [ЕСТЬ] %s.%s, смещение = %d", className, fieldName, off);
+              } else {
+                  sprintf(buf, "  [нет]  %s.%s", className, fieldName);
+              }
+              api->log(buf);
+          }
+
+          __attribute__((visibility("default")))
+          void mylauncher_mod_init(const MlApi *api) {
+              api->log("demo mod: привет из первого тестового мода!");
+
+              const void *playerControl = api->find_class("", "PlayerControl");
+              if (playerControl == 0) {
+                  api->log("demo mod: класс PlayerControl не найден");
+                  return;
+              }
+              api->log("demo mod: класс PlayerControl найден");
+
+              const void *playerPhysics = api->find_class("", "PlayerPhysics");
+              if (playerPhysics != 0) {
+                  api->log("demo mod: класс PlayerPhysics найден");
+              } else {
+                  api->log("demo mod: класс PlayerPhysics НЕ найден");
+              }
+
+              api->log("demo mod: ищу поле скорости среди кандидатов...");
+              const char *candidates[] = { "Speed", "MoveSpeed", "moveSpeed", "PlayerSpeed", "PlayerSpeedMod", "SpeedMod" };
+              int n = (int) (sizeof(candidates) / sizeof(candidates[0]));
+              for (int i = 0; i < n; i++) {
+                  try_field(api, "PlayerControl", playerControl, candidates[i]);
+                  try_field(api, "PlayerPhysics", playerPhysics, candidates[i]);
+              }
+
+              api->log("demo mod: ВСЁ ГОТОВО, цепочка загрузчик -> мод -> движок работает");
+          }
+          EOF_20
+          mkdir -p $(dirname native/proxy.c)
+          cat > native/proxy.c <<'EOF_21'
+          #include <jni.h>
+          #include <dlfcn.h>
+          #include <string.h>
+          #include <stdlib.h>
+          #include <pthread.h>
+          #include <unistd.h>
+          #include <android/log.h>
+          #include <android/asset_manager.h>
+          #include <android/asset_manager_jni.h>
+          #include <stdio.h>
+          #include <sys/stat.h>
+          #include <sys/types.h>
+
+          #define TAG "MyLauncherProxy"
+
+          typedef jint (*OnLoadFn)(JavaVM *, void *);
+
+          /* --- IL2CPP: официальный, публичный C-API движка (il2cpp-api.h из Unity). --- */
+          typedef void *(*il2cpp_domain_get_t)(void);
+          typedef void *(*il2cpp_domain_get_assemblies_t)(const void *domain, size_t *size);
+          typedef const void *(*il2cpp_assembly_get_image_t)(const void *assembly);
+          typedef size_t (*il2cpp_image_get_class_count_t)(const void *image);
+          typedef const void *(*il2cpp_image_get_class_t)(const void *image, size_t index);
+          typedef const char *(*il2cpp_class_get_name_t)(const void *klass);
+          typedef const char *(*il2cpp_class_get_namespace_t)(const void *klass);
+          typedef const void *(*il2cpp_class_get_fields_t)(const void *klass, void **iter);
+          typedef const char *(*il2cpp_field_get_name_t)(const void *field);
+          typedef void *(*il2cpp_thread_attach_t)(const void *domain);
+          typedef const void *(*il2cpp_class_from_name_t)(const void *image, const char *ns, const char *name);
+          typedef const void *(*il2cpp_class_get_field_from_name_t)(const void *klass, const char *name);
+          typedef int (*il2cpp_field_get_offset_t)(const void *field);
+
+          static il2cpp_domain_get_t p_domain_get;
+          static il2cpp_domain_get_assemblies_t p_domain_get_assemblies;
+          static il2cpp_assembly_get_image_t p_assembly_get_image;
+          static il2cpp_image_get_class_count_t p_image_get_class_count;
+          static il2cpp_image_get_class_t p_image_get_class;
+          static il2cpp_class_get_name_t p_class_get_name;
+          static il2cpp_class_get_namespace_t p_class_get_namespace;
+          static il2cpp_class_get_fields_t p_class_get_fields;
+          static il2cpp_field_get_name_t p_field_get_name;
+          static il2cpp_thread_attach_t p_thread_attach;
+          static il2cpp_class_from_name_t p_class_from_name;
+          static il2cpp_class_get_field_from_name_t p_class_get_field_from_name;
+          static il2cpp_field_get_offset_t p_field_get_offset;
+
+          /* Для модуля поиска классов по всем сборкам сразу (мод не обязан знать, в какой сборке что лежит). */
+          static const void **g_images;
+          static size_t g_image_count;
+
+          static JavaVM *g_vm;
+          static volatile char g_path[512] = "@@APK_PATH_MARKER@@";
+
+          static JNIEnv *get_env(JavaVM *vm) {
+              JNIEnv *env = NULL;
+              if ((*vm)->GetEnv(vm, (void **) &env, JNI_VERSION_1_6) != JNI_OK) return NULL;
+              return env;
+          }
+
+          static jobject current_app(JNIEnv *env) {
+              jclass at = (*env)->FindClass(env, "android/app/ActivityThread");
+              if (at == NULL) { (*env)->ExceptionClear(env); return NULL; }
+              jmethodID cur = (*env)->GetStaticMethodID(env, at, "currentApplication", "()Landroid/app/Application;");
+              if (cur == NULL) { (*env)->ExceptionClear(env); return NULL; }
+              jobject app = (*env)->CallStaticObjectMethod(env, at, cur);
+              if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); return NULL; }
+              return app;
+          }
+
+          static void toast_j(JNIEnv *env, jobject app, jstring text) {
+              jclass toast = (*env)->FindClass(env, "android/widget/Toast");
+              if (toast == NULL) { (*env)->ExceptionClear(env); return; }
+              jmethodID mk = (*env)->GetStaticMethodID(env, toast, "makeText",
+                      "(Landroid/content/Context;Ljava/lang/CharSequence;I)Landroid/widget/Toast;");
+              jmethodID show = (*env)->GetMethodID(env, toast, "show", "()V");
+              if (mk == NULL || show == NULL) { (*env)->ExceptionClear(env); return; }
+              jobject t = (*env)->CallStaticObjectMethod(env, toast, mk, app, text, 1);
+              if ((*env)->ExceptionCheck(env) || t == NULL) { (*env)->ExceptionClear(env); return; }
+              (*env)->CallVoidMethod(env, t, show);
+              if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+          }
+
+          static void toast(JNIEnv *env, jobject app, const char *msg) {
+              jstring s = (*env)->NewStringUTF(env, msg);
+              if (s != NULL) toast_j(env, app, s);
+          }
+
+          /* Шлёт строку в лог лаунчера (dev.mylauncher) тем же способом, каким мы показываем toast. */
+          static void send_log(JNIEnv *env, jobject app, const char *msg) {
+              jclass intentCls = (*env)->FindClass(env, "android/content/Intent");
+              if (intentCls == NULL) { (*env)->ExceptionClear(env); return; }
+              jmethodID ctor = (*env)->GetMethodID(env, intentCls, "<init>", "(Ljava/lang/String;)V");
+              jstring action = (*env)->NewStringUTF(env, "dev.mylauncher.GAME_LOG");
+              jobject intent = (*env)->NewObject(env, intentCls, ctor, action);
+              if ((*env)->ExceptionCheck(env) || intent == NULL) { (*env)->ExceptionClear(env); return; }
+
+              jmethodID setClassName = (*env)->GetMethodID(env, intentCls, "setClassName",
+                      "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;");
+              jstring pkg = (*env)->NewStringUTF(env, "dev.mylauncher");
+              jstring cls = (*env)->NewStringUTF(env, "dev.mylauncher.LogReceiver");
+              (*env)->CallObjectMethod(env, intent, setClassName, pkg, cls);
+              if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); return; }
+
+              jmethodID putExtra = (*env)->GetMethodID(env, intentCls, "putExtra",
+                      "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;");
+              jstring key = (*env)->NewStringUTF(env, "msg");
+              jstring val = (*env)->NewStringUTF(env, msg);
+              (*env)->CallObjectMethod(env, intent, putExtra, key, val);
+              if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); return; }
+
+              jclass ctxCls = (*env)->GetObjectClass(env, app);
+              jmethodID sendBroadcast = (*env)->GetMethodID(env, ctxCls, "sendBroadcast", "(Landroid/content/Intent;)V");
+              (*env)->CallVoidMethod(env, app, sendBroadcast, intent);
+              if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+          }
+
+          static int il2cpp_bind(void) {
+              void *h = dlopen("libil2cpp.so", RTLD_NOW | RTLD_NOLOAD);
+              if (h == NULL) {
+                  __android_log_print(ANDROID_LOG_ERROR, TAG, "libil2cpp.so ещё не загружена: %s", dlerror());
+                  return 0;
+              }
+              p_domain_get = (il2cpp_domain_get_t) dlsym(h, "il2cpp_domain_get");
+              p_domain_get_assemblies = (il2cpp_domain_get_assemblies_t) dlsym(h, "il2cpp_domain_get_assemblies");
+              p_assembly_get_image = (il2cpp_assembly_get_image_t) dlsym(h, "il2cpp_assembly_get_image");
+              p_image_get_class_count = (il2cpp_image_get_class_count_t) dlsym(h, "il2cpp_image_get_class_count");
+              p_image_get_class = (il2cpp_image_get_class_t) dlsym(h, "il2cpp_image_get_class");
+              p_class_get_name = (il2cpp_class_get_name_t) dlsym(h, "il2cpp_class_get_name");
+              p_class_get_namespace = (il2cpp_class_get_namespace_t) dlsym(h, "il2cpp_class_get_namespace");
+              p_class_get_fields = (il2cpp_class_get_fields_t) dlsym(h, "il2cpp_class_get_fields");
+              p_field_get_name = (il2cpp_field_get_name_t) dlsym(h, "il2cpp_field_get_name");
+              p_thread_attach = (il2cpp_thread_attach_t) dlsym(h, "il2cpp_thread_attach");
+              p_class_from_name = (il2cpp_class_from_name_t) dlsym(h, "il2cpp_class_from_name");
+              p_class_get_field_from_name = (il2cpp_class_get_field_from_name_t) dlsym(h, "il2cpp_class_get_field_from_name");
+              p_field_get_offset = (il2cpp_field_get_offset_t) dlsym(h, "il2cpp_field_get_offset");
+
+              return p_domain_get && p_domain_get_assemblies && p_assembly_get_image && p_image_get_class_count
+                  && p_image_get_class && p_class_get_name && p_class_get_fields && p_field_get_name && p_thread_attach
+                  && p_class_from_name && p_class_get_field_from_name && p_field_get_offset;
+          }
+
+          /* Собирает список всех загруженных сборок один раз, чтобы моды могли искать классы по имени
+             не заботясь о том, в какой именно сборке игры этот класс лежит. */
+          static void collect_images(void) {
+              const void *domain = p_domain_get();
+              size_t asmCount = 0;
+              void **assemblies = (void **) p_domain_get_assemblies(domain, &asmCount);
+              g_images = (const void **) calloc(asmCount, sizeof(void *));
+              g_image_count = 0;
+              for (size_t i = 0; i < asmCount; i++) {
+                  const void *image = p_assembly_get_image(assemblies[i]);
+                  if (image != NULL) g_images[g_image_count++] = image;
+              }
+          }
+
+          /* --- Функции, которые получает каждый мод через MlApi --- */
+          static JNIEnv *g_mod_env;
+          static jobject g_mod_app;
+
+          static void api_log(const char *msg) {
+              char buf[700];
+              snprintf(buf, sizeof(buf), "[MOD] %s", msg);
+              __android_log_print(ANDROID_LOG_INFO, TAG, "%s", buf);
+              if (g_mod_env != NULL && g_mod_app != NULL) {
+                  send_log(g_mod_env, g_mod_app, buf);
+              }
+          }
+
+          static const void *api_find_class(const char *ns, const char *name) {
+              for (size_t i = 0; i < g_image_count; i++) {
+                  const void *klass = p_class_from_name(g_images[i], ns, name);
+                  if (klass != NULL) return klass;
+              }
+              return NULL;
+          }
+
+          static const void *api_find_field(const void *klass, const char *name) {
+              if (klass == NULL) return NULL;
+              return p_class_get_field_from_name(klass, name);
+          }
+
+          static int api_field_offset(const void *field) {
+              if (field == NULL) return -1;
+              return p_field_get_offset(field);
+          }
+
+          typedef void (*mlapi_log_fn)(const char *msg);
+          typedef const void *(*mlapi_find_class_fn)(const char *ns, const char *name);
+          typedef const void *(*mlapi_find_field_fn)(const void *klass, const char *name);
+          typedef int (*mlapi_field_offset_fn)(const void *field);
+
+          typedef struct {
+              int version;
+              mlapi_log_fn log;
+              mlapi_find_class_fn find_class;
+              mlapi_find_field_fn find_field;
+              mlapi_field_offset_fn field_offset;
+          } MlApi;
+
+          typedef void (*mod_init_fn)(const MlApi *api);
+
+          /* Достаёт .so-моды из assets/mods/ внутри APK и запускает каждый. */
+          static void load_mods(JNIEnv *env, jobject app) {
+              jclass ctxCls = (*env)->GetObjectClass(env, app);
+              jmethodID getAssets = (*env)->GetMethodID(env, ctxCls, "getAssets", "()Landroid/content/res/AssetManager;");
+              jmethodID getFilesDir = (*env)->GetMethodID(env, ctxCls, "getFilesDir", "()Ljava/io/File;");
+              if (getAssets == NULL || getFilesDir == NULL) { (*env)->ExceptionClear(env); return; }
+
+              jobject assetMgrObj = (*env)->CallObjectMethod(env, app, getAssets);
+              jobject filesDirObj = (*env)->CallObjectMethod(env, app, getFilesDir);
+              if ((*env)->ExceptionCheck(env) || assetMgrObj == NULL || filesDirObj == NULL) {
+                  (*env)->ExceptionClear(env);
+                  return;
+              }
+              jclass fileCls = (*env)->GetObjectClass(env, filesDirObj);
+              jmethodID getPath = (*env)->GetMethodID(env, fileCls, "getPath", "()Ljava/lang/String;");
+              jstring filesPathJ = (jstring) (*env)->CallObjectMethod(env, filesDirObj, getPath);
+              const char *filesPathC = (*env)->GetStringUTFChars(env, filesPathJ, NULL);
+              char modsDir[600];
+              snprintf(modsDir, sizeof(modsDir), "%s/mods_extracted", filesPathC);
+              (*env)->ReleaseStringUTFChars(env, filesPathJ, filesPathC);
+              mkdir(modsDir, 0771);
+
+              AAssetManager *mgr = AAssetManager_fromJava(env, assetMgrObj);
+              if (mgr == NULL) { api_log("AAssetManager недоступен"); return; }
+              AAssetDir *dir = AAssetManager_openDir(mgr, "mods");
+              if (dir == NULL) { api_log("папка assets/mods отсутствует в APK"); return; }
+
+              const char *fname;
+              int modCount = 0;
+              while ((fname = AAssetDir_getNextFileName(dir)) != NULL) {
+                  char assetPath[300];
+                  snprintf(assetPath, sizeof(assetPath), "mods/%s", fname);
+                  AAsset *asset = AAssetManager_open(mgr, assetPath, AASSET_MODE_BUFFER);
+                  if (asset == NULL) continue;
+
+                  char outPath[700];
+                  snprintf(outPath, sizeof(outPath), "%s/%s", modsDir, fname);
+                  FILE *out = fopen(outPath, "wb");
+                  if (out != NULL) {
+                      off_t len = AAsset_getLength(asset);
+                      const void *buf = AAsset_getBuffer(asset);
+                      if (buf != NULL) fwrite(buf, 1, (size_t) len, out);
+                      fclose(out);
+                  }
+                  AAsset_close(asset);
+
+                  void *h = dlopen(outPath, RTLD_NOW);
+                  if (h == NULL) {
+                      char msg[400];
+                      snprintf(msg, sizeof(msg), "мод %s не загрузился: %s", fname, dlerror());
+                      api_log(msg);
+                      continue;
+                  }
+                  mod_init_fn init = (mod_init_fn) dlsym(h, "mylauncher_mod_init");
+                  if (init == NULL) {
+                      char msg[300];
+                      snprintf(msg, sizeof(msg), "мод %s: нет функции mylauncher_mod_init", fname);
+                      api_log(msg);
+                      continue;
+                  }
+                  char msg[300];
+                  snprintf(msg, sizeof(msg), "запускаю мод: %s", fname);
+                  api_log(msg);
+
+                  MlApi api = { 1, api_log, api_find_class, api_find_field, api_field_offset };
+                  init(&api);
+                  modCount++;
+              }
+              AAssetDir_close(dir);
+
+              char summary[100];
+              snprintf(summary, sizeof(summary), "загрузка модов завершена, запущено: %d", modCount);
+              api_log(summary);
+          }
+
+          /* Ищет класс PlayerControl во всех загруженных сборках и перечисляет его поля. */
+          static void *probe_thread(void *arg) {
+              (void) arg;
+              sleep(8); /* даём игре время создать домен и загрузить свои сборки */
+
+              JNIEnv *env = NULL;
+              if ((*g_vm)->AttachCurrentThread(g_vm, &env, NULL) != JNI_OK) return NULL;
+              jobject app = current_app(env);
+              if (app == NULL) { (*g_vm)->DetachCurrentThread(g_vm); return NULL; }
+
+              if (!il2cpp_bind()) {
+                  send_log(env, app, "IL2CPP PROBE: не удалось получить функции il2cpp_* из памяти процесса");
+                  (*g_vm)->DetachCurrentThread(g_vm);
+                  return NULL;
+              }
+              send_log(env, app, "== IL2CPP LIVE PROBE ==");
+
+              const void *domain = p_domain_get();
+              p_thread_attach(domain);
+
+              collect_images();
+              char buf[256];
+              snprintf(buf, sizeof(buf), "Сборок (assemblies) загружено: %zu", g_image_count);
+              send_log(env, app, buf);
+
+              const void *targetClass = NULL;
+              for (size_t i = 0; i < g_image_count; i++) {
+                  const void *image = g_images[i];
+                  size_t classCount = p_image_get_class_count(image);
+                  for (size_t j = 0; j < classCount; j++) {
+                      const void *klass = p_image_get_class(image, j);
+                      if (klass == NULL) continue;
+                      const char *name = p_class_get_name(klass);
+                      if (name != NULL && strcmp(name, "PlayerControl") == 0) {
+                          targetClass = klass;
+                          break;
+                      }
+                  }
+                  if (targetClass != NULL) break;
+              }
+
+              if (targetClass == NULL) {
+                  send_log(env, app, "Класс PlayerControl не найден ни в одной сборке");
+              } else {
+                  const char *ns = p_class_get_namespace ? p_class_get_namespace(targetClass) : "";
+                  snprintf(buf, sizeof(buf), "Класс найден: %s.PlayerControl", ns != NULL ? ns : "");
+                  send_log(env, app, buf);
+
+                  void *iter = NULL;
+                  int count = 0;
+                  char list[1800];
+                  list[0] = 0;
+                  const void *field;
+                  while ((field = p_class_get_fields(targetClass, &iter)) != NULL) {
+                      const char *fname = p_field_get_name(field);
+                      if (fname == NULL) continue;
+                      count++;
+                      size_t curLen = strlen(list);
+                      if (curLen < sizeof(list) - 64) {
+                          strcat(list, fname);
+                          strcat(list, ", ");
+                      }
+                  }
+                  snprintf(buf, sizeof(buf), "Полей у PlayerControl: %d", count);
+                  send_log(env, app, buf);
+                  send_log(env, app, list);
+              }
+
+              send_log(env, app, "== IL2CPP LIVE PROBE END ==");
+
+              g_mod_env = env;
+              g_mod_app = app;
+              send_log(env, app, "== MOD LOADER ==");
+              load_mods(env, app);
+              send_log(env, app, "== MOD LOADER END ==");
+
+              (*g_vm)->DetachCurrentThread(g_vm);
+              return NULL;
+          }
+
+          static void run_hook(JavaVM *vm) {
+              JNIEnv *env = get_env(vm);
+              if (env == NULL) return;
+              jobject app = current_app(env);
+              if (app == NULL) { __android_log_print(ANDROID_LOG_ERROR, TAG, "no application"); return; }
+
+              char path[512];
+              for (int i = 0; i < 511; i++) path[i] = g_path[i];
+              path[511] = 0;
+              if (strncmp(path, "@@", 2) == 0 || path[0] == 0) {
+                  toast(env, app, "MyLauncher: путь до лаунчера не задан");
+                  return;
+              }
+
+              jstring jpath = (*env)->NewStringUTF(env, path);
+              jclass dcl = (*env)->FindClass(env, "dalvik/system/DexClassLoader");
+              if (dcl == NULL) { (*env)->ExceptionClear(env); return; }
+              jmethodID ctor = (*env)->GetMethodID(env, dcl, "<init>",
+                      "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/ClassLoader;)V");
+              jclass appc = (*env)->GetObjectClass(env, app);
+              jmethodID gcl = (*env)->GetMethodID(env, appc, "getClassLoader", "()Ljava/lang/ClassLoader;");
+              if (ctor == NULL || gcl == NULL) { (*env)->ExceptionClear(env); return; }
+              jobject parent = (*env)->CallObjectMethod(env, app, gcl);
+              if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); return; }
+
+              jobject loader = (*env)->NewObject(env, dcl, ctor, jpath, NULL, NULL, parent);
+              if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); return; }
+
+              jmethodID lc = (*env)->GetMethodID(env, dcl, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+              jstring cname = (*env)->NewStringUTF(env, "dev.mylauncher.hook.GameHook");
+              jclass hook = (jclass) (*env)->CallObjectMethod(env, loader, lc, cname);
+              if ((*env)->ExceptionCheck(env) || hook == NULL) { (*env)->ExceptionClear(env); return; }
+
+              jmethodID init = (*env)->GetStaticMethodID(env, hook, "init", "(Landroid/app/Application;)V");
+              if ((*env)->ExceptionCheck(env) || init == NULL) { (*env)->ExceptionClear(env); return; }
+              (*env)->CallStaticVoidMethod(env, hook, init, app);
+              if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); return; }
+              __android_log_print(ANDROID_LOG_INFO, TAG, "hook started");
+          }
+
+          JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
+              g_vm = vm;
+              __android_log_print(ANDROID_LOG_INFO, TAG, "proxy loaded");
+              jint version = JNI_VERSION_1_6;
+
+              void *h = dlopen("libmain_orig.so", RTLD_NOW);
+              JNIEnv *env = get_env(vm);
+              jobject app = env != NULL ? current_app(env) : NULL;
+              if (h == NULL) {
+                  __android_log_print(ANDROID_LOG_ERROR, TAG, "cannot load libmain_orig.so: %s", dlerror());
+                  if (app != NULL) toast(env, app, "MyLauncher: ошибка загрузки оригинальной libmain");
+              } else {
+                  OnLoadFn orig = (OnLoadFn) dlsym(h, "JNI_OnLoad");
+                  if (orig != NULL) version = orig(vm, reserved);
+                  __android_log_print(ANDROID_LOG_INFO, TAG, "original libmain loaded");
+              }
+              run_hook(vm);
+
+              pthread_t t;
+              pthread_create(&t, NULL, probe_thread, NULL);
+              pthread_detach(t);
+
+              return version;
+          }
+          EOF_21
+          mkdir -p $(dirname settings.gradle.kts)
+          cat > settings.gradle.kts <<'EOF_22'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "MyLauncher"
+          include(":app")
+          EOF_22
+
+      - name: Build proxy library
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_ROOT}"
+          CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+          echo "NDK: $NDK"
+          ls "$CLANG"
+          mkdir -p app/src/main/assets/mods
+          "$CLANG" -shared -fPIC -O2 -Wl,-z,max-page-size=16384 -o app/src/main/assets/libmain_proxy.so native/proxy.c -llog -ldl -landroid
+          "$CLANG" -shared -fPIC -O2 -Wl,-z,max-page-size=16384 -o app/src/main/assets/mods/demo_mod.so native/demo_mod.c
+          ls -l app/src/main/assets app/src/main/assets/mods
+
+      - name: Create signing key
+        run: |
+          echo "MIIKGAIBAzCCCcIGCSqGSIb3DQEHAaCCCbMEggmvMIIJqzCCBbIGCSqGSIb3DQEHAaCCBaMEggWfMIIFmzCCBZcGCyqGSIb3DQEMCgECoIIFQDCCBTwwZgYJKoZIhvcNAQUNMFkwOAYJKoZIhvcNAQUMMCsEFL1+Yn8T8uL7lvmnrNviJI3u8VxbAgInEAIBIDAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQjDHidG8oCewOgRWDN+xu/gSCBNCLqCaZbxjrGn2eTPG0i53ciUTE+tUl6uKJR0Ek47eEqtTu5jwxLRZHdxRXDWDOM2TBik4iNJQCPV12pVN6f+Wo5/1+NXSJL+RZ2jDZwFjbqerulYuiuwUIyMR80GFkbEm3AjzIczktCSXLqNtuWPCFTfecwkgSPe8DG4BK3RxtGcsBcDJQpvKVSOjJAsZlJUvxYUvNAtiXxbr0jcXqhYf6X+KsnWztQlqGyk/Kh94r9ln2ge5G/WAHTUwiI4OAGXGY9fGiufNcW/rJ7BvnEQuFZ17BIFHxuY6SEW25JACG53fPJ3+1guvECsGITTeevpXiJ7IRr1Q3ubq144Lv0dy3zbIqGCL68XgvpNMPIVUExcoI6SxZihM6zQ0HSSokaeutF0PNE15HwCk91OrY+WQooD2L8Sz+57TNKI9gA8UNAoHUkVEuNxTbpFITcTnvRD7+hUSHZj5emOcwUHw00SqSNLrLxWiS+C16GYkoaRHp5duXQvmFCSHWUU9l8uynrct+2HCf8+gFDIhXmEW9Ee3L+6r0uf4ZYouWNwJTfBAahal/4AgAyvh+iUM1U3zV5ORFyS+/If81j4+TXCdOL8FXXYiaVSiYBuMQiBYIyKotMRRpRELOxa1uUH3Af+iVsln/6VLrDAFUuePEZ/Vs4PJBCke1HCoNMIz/oRrtQwmiaEZs/JQvF5xGJ8ReUA6pIhO8G+pQnQzOj6lYePgqPGpUAF6ECwATu24LpE43xXBeN/qspCfw4SBiXNHe8baj6OUId3fhCH9GQB4/KE9tNh5PHtqFOh9Lxoy3elxY8voGH2qIur+hlYRTqQVXYFQIEG+/sOGirISEUpUYZxc+hsNwjAhpNEvOOT+QyvFU6GMTy86Nzit2GZYwCiWcPMYVaDZgmi+3SFvQeZXH5MQQ7rhAhJMuiQbxcwNA+luUXxtb20n5w61BQjBIla5o9A0BaMfPhZ1XXiToLSONCRvH02ypaKI3u6JcqiMMRRdBgJnj5eiWMV98OmpfaaA89qstFBHDPt9Jc0AmUHutbdlW50VOP2sRLc8RViOaZA62AghjJZebuz/zVSPzD6CjoOslouSOqh68eND3Gc5Vwgpd9u0U5zAy4LT9GqtjmDXT7taFY0MhWYymJPb1QjoI0vd49fMHXG6IZhadzLQVX5vE+AQ7RFhM2WWYnTxO4SVc3hQm0RAn9SRPX7XdPvJDaIHbcuCLMdkfkyNihMNG+RVbB2vhJsltWAgKR4VdIJMqIFfhx0XvPyCc84dOsp1fC+3NRxs8hxezYli06Tw7JkKRCo60AVdeyAurD3CIY6O9cvauOnkLCeQZIz3CtdQD+0tj87xkVdUVmwMVrwzyZnIsbwj2JAVXnfFDTDC2vZEoHiEoHatqKFs6mQuhWYOSgv7R1sPd+chAdQIIOEg02NpZzvMW9RyEwG/QFJK/SE6Ot85d5UNjaWJoQ+c+tTFTF8smeu/uytXVIpF/9TeG7i0pPmccG+ucSZTjkxKvjzzXjiVqI/YujOQeOSpRmUGMYkRuLtlOz475W67Z9UOPCrS7Dz0syxafixfmir73XL71RPs78yIeEJjqZPygmsLLvnF/lU7OgT0UI00OAhJya2T/oRd0wl8i5kl7i1aruVqnEi5AojFEMB8GCSqGSIb3DQEJFDESHhAAbABhAHUAbgBjAGgAZQByMCEGCSqGSIb3DQEJFTEUBBJUaW1lIDE3OTU5NTIyOTM5NzUwggPxBgkqhkiG9w0BBwagggPiMIID3gIBADCCA9cGCSqGSIb3DQEHATBmBgkqhkiG9w0BBQ0wWTA4BgkqhkiG9w0BBQwwKwQUsjBz+Q66zRmuwYgU/6dpvsqccfgCAicQAgEgMAwGCCqGSIb3DQIJBQAwHQYJYIZIAWUDBAEqBBDsyc0Z12BwHCcNw031uvhWgIIDYDCZbQGVAg5Lj0ISI6eZuSApMo0ACja/N7ZsMUYOBJwdX+VdpujZspcEYZwMnQmAyXwH1F9kfauZNU9FM8cE07nLzfZbBTwxn2IdoxRDd3VhhsiE1w5gOLZPKqoo8LBK3F40Dx41Bt+Uek3banmVntkWNbPlwwN6HIk7jFICNitHrBZRXulPPq42fQohoOvTvpS+yKMutlaQrekK+kG/F3wREkHykufMN3pXlFi4PZu0ccEp3TpoIcq4Dt6atUtIlqeaG9lhDQXRYrl/92zxfsGU0jAi2BuVNVpP2srMTDU7jd3dRGqaLr7IBB2v7ae5tA5IT488OQFXbfeaDtQasTn+j8nHRkWUitqueIZIXTh5NhQnthH6RyrqN3IotqsMETY6AL48GAjZI66PUsffcnNk53VotRogkpJwuOkkrBSjVLJvr8D57egaGWW4QNTEzK+uDst7WtV44QqU9hVafegAzXla0XBvikr4ylu6YK9thx0KeQFLdrvgNvZFsAdshXjKNsIKe6o+2S3IkWc+rjV/GtkYXYoWVySzXZDtfxCdtXXaw7F5lbrfLlSf6QH6lHce/1Rcqo+AcQ7H4fi0ebMfxRgI9vYGFLMq5vT+/iRn1PrvaDtkAbuSbYWVFPA7ei66Zvwt8CHJdwBgRl/W1xd1c7R5Z9NEq7WLY0quA/jJ0yGc7djknjQZH4/z6JhBpY+eLz1r0XD/v2CoTFThUc6mbT15AV9zL3AydblF+xi9eXSMo0XuzLv0rvQWvLqooeQh8fEp+DDXELYNts6e2PRhPKzcZ49O5+il3NyPsBtwtmTEr9E092zwulj2aDzg+n9mQJYJgumEDVloTpehGVN4/8fcasptOWTUlzXSeB37axklxvbYBWhYVK6awYuizxYmhQZZEe63bXyp6zRQNlUwBkVDqNqfCIzxZfDbA53UJOLTIGNjUrAryr4NbGxx+EY99gJA34kLmWmIIj0m5aRgB1HJOaloXA16Y/6mP/DePN+oJ6bNu4K1Vd1gat8x6BLxmtDNAhw2ijWFgkbb4PGEOiafkMmzaeuWARPf/VjW18W31vFAlX3BWKeAumGEf+a9pwyIkkU8tNdOV4PBQ/yQrOfl+KlYjgfU0plEWwb2ikA/KrYAd0W/KKCBA2F8azBNMDEwDQYJYIZIAWUDBAIBBQAEILvfAsPEDxSNwboCRjR1g7QmpKeqdHnw0/6nQYgninyDBBSngj0c3BD5nQd0tMRUDiqGA5tD0gICJxA=" | base64 -d > app/launcher.p12
+          ls -l app/launcher.p12
+
+      - name: Build
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MyLauncher-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
