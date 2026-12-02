@@ -740,6 +740,7 @@ jobs:
 
                   Item("_h3", "Для проверок (только хост)", 'H', ""),
                   Item("SoloStart", "Запускать партию в одиночку", 'B', "1"),
+                  Item("NoGameEnd", "Не завершать партию автоматически", 'B', "1"),
                   Item("ForceRoleSelf", "Назначить себе роль после старта", 'S', "Impostor", roleChoices)
               )
 
@@ -1823,6 +1824,9 @@ jobs:
           static void *g_lastShip = 0;
           static int g_shipTicks = 0;
           static int g_roleDone = 0;
+          static int g_roleCheckTicks = 0;
+          static int g_endResets = 0;
+          static int g_endLogged = 0;
 
           static void *get_instance(const MlApi *api, const void *klass, const char **usedName) {
               if (klass == 0) return 0;
@@ -2031,6 +2035,61 @@ jobs:
               *p = 1;
           }
 
+          /* Читает из игры, какая роль у игрока сейчас: PlayerControl -> CachedPlayerData -> Role -> Role. */
+          static void log_current_role(const MlApi *api, void *local) {
+              char buf[200];
+              const void *fData = api->find_field(g_cPlayerControl, "CachedPlayerData");
+              if (fData == 0) { api->log("host mod: роль: у PlayerControl нет CachedPlayerData"); return; }
+              void *data = read_ptr(local, api->field_offset(fData));
+              if (data == 0) { api->log("host mod: роль: CachedPlayerData пуст"); return; }
+              const void *dataClass = api->get_object_class(data);
+              const void *fRole = api->find_field(dataClass, "Role");
+              if (fRole == 0) {
+                  sprintf(buf, "host mod: роль: в классе %s нет поля Role", api->class_name(dataClass));
+                  api->log(buf);
+                  return;
+              }
+              void *roleObj = read_ptr(data, api->field_offset(fRole));
+              if (roleObj == 0) { api->log("host mod: роль: объект роли пуст"); return; }
+              const void *roleClass = api->get_object_class(roleObj);
+              const void *fType = api->find_field(roleClass, "Role");
+              if (fType == 0) {
+                  sprintf(buf, "host mod: роль: класс роли %s, поля Role нет", api->class_name(roleClass));
+                  api->log(buf);
+                  return;
+              }
+              int value = *(int *) ((char *) roleObj + api->field_offset(fType));
+              sprintf(buf, "host mod: роль игрока сейчас: класс %s, значение RoleTypes = %d", api->class_name(roleClass), value);
+              api->log(buf);
+          }
+
+          /* Выключает автоматическое завершение партии (нужно для проверок в одиночку). */
+          static void handle_no_game_end(const MlApi *api, void *gm) {
+              const char *v = cfg(api, "NoGameEnd");
+              if (v == 0 || atoi(v) == 0) return;
+              const void *f = api->find_field(g_cGameManager, "<ShouldCheckForGameEnd>k__BackingField");
+              if (f == 0) f = api->find_field(g_cGameManager, "ShouldCheckForGameEnd");
+              if (f == 0) {
+                  if (!g_endLogged) { g_endLogged = 1; api->log("host mod: поле ShouldCheckForGameEnd не найдено"); }
+                  return;
+              }
+              unsigned char *p = (unsigned char *) gm + api->field_offset(f);
+              char buf[160];
+              if (!g_endLogged) {
+                  g_endLogged = 1;
+                  sprintf(buf, "host mod: ShouldCheckForGameEnd сейчас %d, выключаю проверку конца партии", *p);
+                  api->log(buf);
+              }
+              if (*p != 0) {
+                  *p = 0;
+                  g_endResets++;
+                  if (g_endResets <= 5 || g_endResets % 50 == 0) {
+                      sprintf(buf, "host mod: игра включила проверку конца партии, выключаю снова (раз: %d)", g_endResets);
+                      api->log(buf);
+                  }
+              }
+          }
+
           /* Назначает хосту выбранную роль, когда партия началась и роли уже раздали. */
           static void handle_force_role(const MlApi *api) {
               const char *roleName = cfg(api, "ForceRoleSelf");
@@ -2050,6 +2109,7 @@ jobs:
                   api->log("host mod: партия началась (карта загружена)");
               }
               g_shipTicks++;
+              if (g_roleCheckTicks > 0 && --g_roleCheckTicks == 0) log_current_role(api, local);
               if (g_roleDone || g_shipTicks < 40) return; /* ждём ~4 секунды: пусть игра сама раздаст роли */
 
               const void *fAssigned = api->find_field(g_cPlayerControl, "roleAssigned");
@@ -2071,9 +2131,10 @@ jobs:
               unsigned char canOverride = 1;
               void *args[2] = { &rv, &canOverride };
               api->invoke(rpc, local, args);
-              sprintf(buf, "host mod: твоя роль сменена на %s (значение %d)", roleName, rv);
+              sprintf(buf, "host mod: вызван RpcSetRole на %s (значение %d), проверю результат", roleName, rv);
               api->log(buf);
               g_roleDone = 1;
+              g_roleCheckTicks = 15; /* через ~1,5 секунды прочитаем роль обратно */
           }
 
           __attribute__((visibility("default")))
@@ -2108,6 +2169,7 @@ jobs:
                   return;
               }
 
+              handle_no_game_end(api, gm);
               handle_force_role(api);
 
               void *opts = 0;
