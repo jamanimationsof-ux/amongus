@@ -1824,7 +1824,7 @@ jobs:
           static void *g_lastShip = 0;
           static int g_shipTicks = 0;
           static int g_roleDone = 0;
-          static int g_roleCheckTicks = 0;
+          static int g_sinceRole = -1;
           static int g_endResets = 0;
           static int g_endLogged = 0;
 
@@ -2035,32 +2035,54 @@ jobs:
               *p = 1;
           }
 
-          /* Читает из игры, какая роль у игрока сейчас: PlayerControl -> CachedPlayerData -> Role -> Role. */
-          static void log_current_role(const MlApi *api, void *local) {
-              char buf[200];
-              const void *fData = api->find_field(g_cPlayerControl, "CachedPlayerData");
-              if (fData == 0) { api->log("host mod: роль: у PlayerControl нет CachedPlayerData"); return; }
-              void *data = read_ptr(local, api->field_offset(fData));
-              if (data == 0) { api->log("host mod: роль: CachedPlayerData пуст"); return; }
+          /* По объекту данных игрока (NetworkedPlayerInfo) читает роль: data.Role.Role */
+          static void log_role_from_data(const MlApi *api, void *data, const char *tag) {
+              char buf[240];
+              if (data == 0) {
+                  sprintf(buf, "host mod: роль [%s]: объект данных игрока пуст", tag);
+                  api->log(buf);
+                  return;
+              }
               const void *dataClass = api->get_object_class(data);
               const void *fRole = api->find_field(dataClass, "Role");
               if (fRole == 0) {
-                  sprintf(buf, "host mod: роль: в классе %s нет поля Role", api->class_name(dataClass));
+                  sprintf(buf, "host mod: роль [%s]: в классе %s нет поля Role", tag, api->class_name(dataClass));
                   api->log(buf);
                   return;
               }
               void *roleObj = read_ptr(data, api->field_offset(fRole));
-              if (roleObj == 0) { api->log("host mod: роль: объект роли пуст"); return; }
+              if (roleObj == 0) {
+                  sprintf(buf, "host mod: роль [%s]: объект роли пуст", tag);
+                  api->log(buf);
+                  return;
+              }
               const void *roleClass = api->get_object_class(roleObj);
               const void *fType = api->find_field(roleClass, "Role");
               if (fType == 0) {
-                  sprintf(buf, "host mod: роль: класс роли %s, поля Role нет", api->class_name(roleClass));
+                  sprintf(buf, "host mod: роль [%s]: класс роли %s, поля Role нет", tag, api->class_name(roleClass));
                   api->log(buf);
                   return;
               }
               int value = *(int *) ((char *) roleObj + api->field_offset(fType));
-              sprintf(buf, "host mod: роль игрока сейчас: класс %s, значение RoleTypes = %d", api->class_name(roleClass), value);
+              sprintf(buf, "host mod: роль [%s]: класс %s, RoleTypes = %d", tag, api->class_name(roleClass), value);
               api->log(buf);
+          }
+
+          /* Читает роль двумя путями: через свойство Data (основной) и через поле CachedPlayerData (для сравнения). */
+          static void log_current_role(const MlApi *api, void *local, int secondsHint) {
+              char tag[64];
+              const void *getData = api->find_method(g_cPlayerControl, "get_Data", 0);
+              sprintf(tag, "Data, +%d с", secondsHint);
+              if (getData == 0) {
+                  api->log("host mod: роль: метод get_Data не найден");
+              } else {
+                  log_role_from_data(api, api->invoke(getData, local, 0), tag);
+              }
+              const void *fCached = api->find_field(g_cPlayerControl, "CachedPlayerData");
+              if (fCached != 0) {
+                  sprintf(tag, "CachedPlayerData, +%d с", secondsHint);
+                  log_role_from_data(api, read_ptr(local, api->field_offset(fCached)), tag);
+              }
           }
 
           /* Выключает автоматическое завершение партии (нужно для проверок в одиночку). */
@@ -2106,10 +2128,16 @@ jobs:
                   g_lastShip = ship;
                   g_shipTicks = 0;
                   g_roleDone = 0;
+                  g_sinceRole = -1;
                   api->log("host mod: партия началась (карта загружена)");
               }
               g_shipTicks++;
-              if (g_roleCheckTicks > 0 && --g_roleCheckTicks == 0) log_current_role(api, local);
+              if (g_sinceRole >= 0) {
+                  g_sinceRole++;
+                  if (g_sinceRole == 15) log_current_role(api, local, 1);
+                  else if (g_sinceRole == 50) log_current_role(api, local, 5);
+                  else if (g_sinceRole == 120) log_current_role(api, local, 12);
+              }
               if (g_roleDone || g_shipTicks < 40) return; /* ждём ~4 секунды: пусть игра сама раздаст роли */
 
               const void *fAssigned = api->find_field(g_cPlayerControl, "roleAssigned");
@@ -2134,7 +2162,7 @@ jobs:
               sprintf(buf, "host mod: вызван RpcSetRole на %s (значение %d), проверю результат", roleName, rv);
               api->log(buf);
               g_roleDone = 1;
-              g_roleCheckTicks = 15; /* через ~1,5 секунды прочитаем роль обратно */
+              g_sinceRole = 0; /* дальше читаем роль обратно через 1,5 / 5 / 12 секунд */
           }
 
           __attribute__((visibility("default")))
