@@ -1508,6 +1508,23 @@ jobs:
           static int g_waitLogged = 0;
           static void *g_lastOptions = 0;
 
+          /* Перебирает возможные имена статического поля-синглтона и возвращает первый найденный объект. */
+          static void *get_instance(const MlApi *api, const void *klass, const char **usedName) {
+              const char *names[] = { "<Instance>k__BackingField", "Instance", "instance", "<instance>k__BackingField", "_instance" };
+              for (int i = 0; i < 5; i++) {
+                  void *o = api->get_static_object(klass, names[i]);
+                  if (o != 0) {
+                      if (usedName) *usedName = names[i];
+                      return o;
+                  }
+              }
+              return 0;
+          }
+
+          static int g_dumpedClasses = 0;   /* битовая маска: 1 = GameOptionsManager, 2 = AmongUsClient, 4 = GameManager */
+          static int g_waitTicks = 0;
+          static int g_foundLogged = 0;
+
           static void *read_ptr(void *obj, int offset) {
               return *(void **) ((char *) obj + offset);
           }
@@ -1545,15 +1562,32 @@ jobs:
           void mylauncher_mod_tick(const MlApi *api) {
               if (!g_ready) return;
 
-              void *manager = api->get_static_object(g_cGameOptionsManager, "<Instance>k__BackingField");
-              void *client = api->get_static_object(g_cAmongUsClient, "<Instance>k__BackingField");
-              void *gm = api->get_static_object(g_cGameManager, "<Instance>k__BackingField");
+              const char *nameM = 0, *nameC = 0, *nameG = 0;
+              void *manager = get_instance(api, g_cGameOptionsManager, &nameM);
+              void *client = get_instance(api, g_cAmongUsClient, &nameC);
+              void *gm = get_instance(api, g_cGameManager, &nameG);
               if (manager == 0 || client == 0 || gm == 0) {
-                  if (!g_waitLogged) {
-                      g_waitLogged = 1;
-                      api->log("host mod: комнаты ещё нет, жду (создай комнату и зайди в лобби)");
+                  /* Раз в ~30 секунд сообщаем, чего именно не хватает; устройство таких классов выводим один раз. */
+                  if (g_waitTicks % 300 == 0) {
+                      char wbuf[220];
+                      sprintf(wbuf, "host mod: жду. GameOptionsManager=%s, AmongUsClient=%s, GameManager=%s",
+                              manager ? "есть" : "НЕТ", client ? "есть" : "НЕТ", gm ? "есть" : "НЕТ");
+                      api->log(wbuf);
+                  }
+                  g_waitTicks++;
+                  if (g_waitTicks > 50) { /* ~5 секунд ожидания: если всё ещё нет, показываем устройство классов */
+                      if (!manager && !(g_dumpedClasses & 1)) { g_dumpedClasses |= 1; api->dump_class(g_cGameOptionsManager); }
+                      if (!client && !(g_dumpedClasses & 2)) { g_dumpedClasses |= 2; api->dump_class(g_cAmongUsClient); }
+                      if (!gm && !(g_dumpedClasses & 4) && g_waitTicks > 300) { g_dumpedClasses |= 4; api->dump_class(g_cGameManager); }
                   }
                   return;
+              }
+              if (!g_foundLogged) {
+                  g_foundLogged = 1;
+                  char fbuf[240];
+                  sprintf(fbuf, "host mod: найдены Instance: GameOptionsManager через %s, AmongUsClient через %s, GameManager через %s",
+                          nameM, nameC, nameG);
+                  api->log(fbuf);
               }
 
               int host = am_host(api, client);
