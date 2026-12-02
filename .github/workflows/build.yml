@@ -98,6 +98,7 @@ jobs:
                   </activity>
 
                   <activity android:name=".LogActivity" />
+                  <activity android:name=".SettingsActivity" />
 
                   <receiver
                       android:name=".InstallReceiver"
@@ -532,7 +533,10 @@ jobs:
                   } catch (e: Exception) {
                       say("Не удалось прочитать встроенные моды: " + e)
                   }
-                  val extraAssets: Map<String, ByteArray>? = if (extraMap.isEmpty()) null else extraMap
+                  val cfg = HostSettings.buildConfig(ctx)
+                  extraMap["assets/mods/host_settings.cfg"] = cfg.toByteArray()
+                  Logger.log("Файл настроек для копии:\n" + cfg)
+                  val extraAssets: Map<String, ByteArray>? = extraMap
 
                   val work = File(ctx.filesDir, "clone")
                   work.deleteRecursively()
@@ -671,8 +675,74 @@ jobs:
               }
           }
           EOF_7
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/HostSettings.kt)
+          cat > app/src/main/java/dev/mylauncher/HostSettings.kt <<'EOF_8'
+          package dev.mylauncher
+
+          import android.content.Context
+
+          /** Список настроек комнаты, которые мод может поменять, и их сохранение в лаунчере. */
+          object HostSettings {
+              class Item(val key: String, val label: String, val type: Char, val hint: String)
+
+              // type: F = дробное число, I = целое, B = переключатель
+              val items = listOf(
+                  Item("PlayerSpeedMod", "Скорость игроков (×)", 'F', "1.0"),
+                  Item("CrewLightMod", "Обзор команды (×)", 'F', "1.0"),
+                  Item("ImpostorLightMod", "Обзор предателей (×)", 'F', "1.5"),
+                  Item("KillCooldown", "Перезарядка убийства (с)", 'F', "30"),
+                  Item("KillDistance", "Дистанция убийства (0 близко, 1 средне, 2 далеко)", 'I', "1"),
+                  Item("NumCommonTasks", "Общих заданий", 'I', "1"),
+                  Item("NumLongTasks", "Длинных заданий", 'I', "1"),
+                  Item("NumShortTasks", "Коротких заданий", 'I', "2"),
+                  Item("NumEmergencyMeetings", "Экстренных собраний на игрока", 'I', "1"),
+                  Item("EmergencyCooldown", "Перезарядка собраний (с)", 'I', "15"),
+                  Item("DiscussionTime", "Время обсуждения (с)", 'I', "15"),
+                  Item("VotingTime", "Время голосования (с, 0 = без лимита)", 'I', "120"),
+                  Item("NumImpostors", "Количество предателей", 'I', "1"),
+                  Item("GhostsDoTasks", "Призраки делают задания", 'B', "1"),
+                  Item("ConfirmImpostor", "Показывать роль изгнанного", 'B', "0"),
+                  Item("VisualTasks", "Визуальные задания", 'B', "1"),
+                  Item("AnonymousVotes", "Анонимное голосование", 'B', "0")
+              )
+
+              fun prefs(ctx: Context) = ctx.getSharedPreferences("host_settings", Context.MODE_PRIVATE)
+
+              fun isOn(ctx: Context, key: String) = prefs(ctx).getBoolean("on_$key", false)
+
+              fun value(ctx: Context, item: Item): String = prefs(ctx).getString("val_" + item.key, item.hint) ?: item.hint
+
+              fun save(ctx: Context, key: String, on: Boolean, value: String) {
+                  prefs(ctx).edit().putBoolean("on_$key", on).putString("val_$key", value).apply()
+              }
+
+              fun resetAll(ctx: Context) {
+                  prefs(ctx).edit().clear().apply()
+              }
+
+              /** Текст файла настроек для копии игры: только включённые пункты, строки вида ключ=значение. */
+              fun buildConfig(ctx: Context): String {
+                  val sb = StringBuilder("# создано лаунчером\n")
+                  for (item in items) {
+                      if (!isOn(ctx, item.key)) continue
+                      val raw = value(ctx, item).trim().replace(',', '.')
+                      val v: String? = when (item.type) {
+                          'F' -> raw.toFloatOrNull()?.let { if (it < 0f) 0f else it }?.toString()
+                          'I' -> (raw.toIntOrNull() ?: raw.toFloatOrNull()?.toInt())?.let { if (it < 0) 0 else it }?.toString()
+                          else -> if (raw == "1") "1" else "0"
+                      }
+                      if (v == null) {
+                          Logger.log("Настройка " + item.key + ": некорректное значение '" + raw + "', пропущена")
+                          continue
+                      }
+                      sb.append(item.key).append('=').append(v).append('\n')
+                  }
+                  return sb.toString()
+              }
+          }
+          EOF_8
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/Il2CppProbe.kt)
-          cat > app/src/main/java/dev/mylauncher/Il2CppProbe.kt <<'EOF_8'
+          cat > app/src/main/java/dev/mylauncher/Il2CppProbe.kt <<'EOF_9'
           package dev.mylauncher
 
           import android.content.Context
@@ -839,9 +909,9 @@ jobs:
                   }
               }
           }
-          EOF_8
+          EOF_9
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/InstallReceiver.kt)
-          cat > app/src/main/java/dev/mylauncher/InstallReceiver.kt <<'EOF_9'
+          cat > app/src/main/java/dev/mylauncher/InstallReceiver.kt <<'EOF_10'
           package dev.mylauncher
 
           import android.content.BroadcastReceiver
@@ -869,9 +939,9 @@ jobs:
                   }
               }
           }
-          EOF_9
+          EOF_10
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/Keys.kt)
-          cat > app/src/main/java/dev/mylauncher/Keys.kt <<'EOF_10'
+          cat > app/src/main/java/dev/mylauncher/Keys.kt <<'EOF_11'
           package dev.mylauncher
 
           // Ключ подписи для копии игры (генерируется один раз, только для этого проекта).
@@ -879,9 +949,9 @@ jobs:
               const val PRIVATE_PKCS8 = "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCRfG/Gc0y6MS123U925zSZqgRnunjE2IghVQbhPAOIjE7H+eIhiElu5SryOtFtySeeOQe/j42g9T8IcdOEtVioylmHJu2tTEWfx0cqPCeArXXBZrFEDf8kj/KbcivnuNSAYkpcNBN/xXW2cqlxp/dCR+B8Gwhjr718FaGYaaZ85XbGUCPs5RNZaq1y8L5MJEMmKmveTfuoF3PWtS+dEQs2l+GBMVrh89nDPx/4afj3E182gGXVHD3Jj+bFUqYTZ6zmRAyX6IAyhv9v2rq5f0S4neGEW/9uOzo6iLtyXOH82qTVZEpe2LAlrjDAalTDkQGICT6yFtJv85RN/Zf7XjoZAgMBAAECggEABMg7aTO+UbHls3dRRHCBRjE4/EZzORgSbXMzr3oRdjyBS9vpPb6AdACltPR9R2eg72VsFEdiosNz0OR1g/JtNP1u58ritv/IwBiOBcqYQhoM+aKwubK7y+kV91uq4jf2UoCWUQDaEc14cdsM3qktimjZJD1688IvbzzwNxWt88yPR3fgYkJeHtkL0Wi82mdGTPV0oI8tGvWqPk6LjflR0CwqtgvL175PrjXhdzJiMeJCC+fgLswLu3actNxBEZETs/GEY8zTGyEuomy7jDZf5kYE22f8mPY4iy8elQhGTGhEISlm6+udDsx/k4xl79epbp4rMBm9HJhJstDNI4iyKQKBgQDH3++e4txRbBRa1MTLW/dId6rV6e+wrCfpWQX+AidZALAYvC6jCZ2Of54ah+8MqU4pVuS4Nj9UMDQwIRP5zpd38Xo824y6yefksujWpU+DQGof+f1Y61lHTob9TM2qvMPkSmRNkyTMKPxVrWrn4K60q80s09TevWKesTq6LJxXfQKBgQC6VsCxd9FrWIifNqh+JbJOj6nqWAt8jGRmv/gxaob8KXbAE+IpXQ0QyztEe0lqONoo0wvOpSjarxcFxfCSVS2zDFNpDpfymyb/NvJaQpfTl26XFzfq7MmuGejMPqsCgfNkzzvnwdof6q8uBnanhUeeUtsUX8xqAJyNuDzs/vLHzQKBgFlmFyZo8ARXJC+QVUlkJBG8vKObVAMgrWVY1S5Mxk6v2RPnL7Dqvxcai5vwSwLNw1EINZsTYHYGbYFNekLUnbkfP/5ycNqnLlqDj1Nac1sQd6c/yIp6Ed+sBwLK1H7WmYPFpmFwPBg5CMxFmbiHLX1QDqBLSz4pVTAHs23MQE19AoGBAKe7ia72TROU2T6AJAGRi0S+e1QQNx7A/WukaBSLcMCxzkwuWcmkEivI1Sva0oYEcRSIjTtRXkoji9TNjbUbaYyfjsGluk9PLDZVzqhDA4oa6RimdNZKmWzXs7+Otb8HHQHkrWb8D43lYhVLCinXhlVU/hID/ex5anMDogwvnnkNAoGBAJWDQL+Au+BA+aTtU9/+Dd7DcSi1E41X90ENxZKJFrHBo2eOnUEY469DdM8+ZugvxDjYi5ucuhVE+0uD0BqGcJOSdscUNZJqIJ8yZrKTmyI2nH3uJuLUKiV42iTnEsFNhfv4bk7oC471elDgIQBT78wTCOOZqL32JosBnBRz/UwI"
               const val CERT_X509 = "MIIDQzCCAiugAwIBAgIUJtl3xEfHRTyz5ohrxe92wDcNOaswDQYJKoZIhvcNAQELBQAwMDEZMBcGA1UEAwwQTXlMYXVuY2hlciBDbG9uZTETMBEGA1UECgwKTXlMYXVuY2hlcjAgFw0yNjExMjkxMTEyMzlaGA8yMDc2MTExNjExMTIzOVowMDEZMBcGA1UEAwwQTXlMYXVuY2hlciBDbG9uZTETMBEGA1UECgwKTXlMYXVuY2hlcjCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAJF8b8ZzTLoxLXbdT3bnNJmqBGe6eMTYiCFVBuE8A4iMTsf54iGISW7lKvI60W3JJ545B7+PjaD1Pwhx04S1WKjKWYcm7a1MRZ/HRyo8J4CtdcFmsUQN/ySP8ptyK+e41IBiSlw0E3/FdbZyqXGn90JH4HwbCGOvvXwVoZhppnzldsZQI+zlE1lqrXLwvkwkQyYqa95N+6gXc9a1L50RCzaX4YExWuHz2cM/H/hp+PcTXzaAZdUcPcmP5sVSphNnrOZEDJfogDKG/2/aurl/RLid4YRb/247OjqIu3Jc4fzapNVkSl7YsCWuMMBqVMORAYgJPrIW0m/zlE39l/teOhkCAwEAAaNTMFEwHQYDVR0OBBYEFALRj2To1hk85BR920v557tsF8RZMB8GA1UdIwQYMBaAFALRj2To1hk85BR920v557tsF8RZMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEBAAA4mihVm18OMlZfAHccIv6aQ3CjMwf4DeRCov7jkEaW7ikH40wS6RmEDXM2xfLZ9zjp9bTzzrEVrLWnKTr/E7grOcNxFz3x9xbMJJpexdeR0lBvzO4YxTxyFRlVoPdu1ddcPjfjgnEGDicVigSRRkZN6+gXlfRJL1PQ/oCXJkwTZrOTbLcdc84j02xqW9rVJhG9BSv/JZxLJrA44JIVRMHUciSLFkXqWzmtNKiUfi4dfPTE1nNW8i1rMbVXjPjKUHYhxQ5EQe6BnVMJO05hVrTsi7eevdPC0GJb5IE1u0TfqhEznsGEEC+/eLKWM0zwEUQ50exlce9nnjViUCrVfrw="
           }
-          EOF_10
+          EOF_11
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/LogActivity.kt)
-          cat > app/src/main/java/dev/mylauncher/LogActivity.kt <<'EOF_11'
+          cat > app/src/main/java/dev/mylauncher/LogActivity.kt <<'EOF_12'
           package dev.mylauncher
 
           import android.app.Activity
@@ -944,9 +1014,9 @@ jobs:
                   setContentView(root)
               }
           }
-          EOF_11
+          EOF_12
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/LogReceiver.kt)
-          cat > app/src/main/java/dev/mylauncher/LogReceiver.kt <<'EOF_12'
+          cat > app/src/main/java/dev/mylauncher/LogReceiver.kt <<'EOF_13'
           package dev.mylauncher
 
           import android.content.BroadcastReceiver
@@ -961,9 +1031,9 @@ jobs:
                   Logger.log("[ИГРА] $msg")
               }
           }
-          EOF_12
+          EOF_13
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/Logger.kt)
-          cat > app/src/main/java/dev/mylauncher/Logger.kt <<'EOF_13'
+          cat > app/src/main/java/dev/mylauncher/Logger.kt <<'EOF_14'
           package dev.mylauncher
 
           import android.content.Context
@@ -1010,9 +1080,9 @@ jobs:
                   }
               }
           }
-          EOF_13
+          EOF_14
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/MainActivity.kt)
-          cat > app/src/main/java/dev/mylauncher/MainActivity.kt <<'EOF_14'
+          cat > app/src/main/java/dev/mylauncher/MainActivity.kt <<'EOF_15'
           package dev.mylauncher
 
           import android.app.Activity
@@ -1071,6 +1141,9 @@ jobs:
 
                   root.addView(button("Запустить Among Us") { launchGame() })
                   root.addView(button("Добавить мод (файл)") { pickMod() })
+                  root.addView(button("Настройки комнаты (host)") {
+                      startActivity(Intent(this, SettingsActivity::class.java))
+                  })
                   root.addView(button("Проверить IL2CPP API") {
                       Thread {
                           Il2CppProbe.run(this) { }
@@ -1233,9 +1306,9 @@ jobs:
                   startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:" + Clone.NEW_PKG)))
               }
           }
-          EOF_14
+          EOF_15
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/ModStore.kt)
-          cat > app/src/main/java/dev/mylauncher/ModStore.kt <<'EOF_15'
+          cat > app/src/main/java/dev/mylauncher/ModStore.kt <<'EOF_16'
           package dev.mylauncher
 
           import android.content.Context
@@ -1291,9 +1364,133 @@ jobs:
                   Logger.log("Mod deleted: $name")
               }
           }
-          EOF_15
+          EOF_16
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/SettingsActivity.kt)
+          cat > app/src/main/java/dev/mylauncher/SettingsActivity.kt <<'EOF_17'
+          package dev.mylauncher
+
+          import android.app.Activity
+          import android.graphics.Color
+          import android.os.Bundle
+          import android.text.InputType
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.CheckBox
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.Switch
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class SettingsActivity : Activity() {
+
+              private class Row(val item: HostSettings.Item, val check: CheckBox, val input: EditText?, val sw: Switch?)
+
+              private val rows = ArrayList<Row>()
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  Logger.init(this)
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(16), dp(24), dp(16), dp(24))
+                  }
+                  root.addView(TextView(this).apply {
+                      text = "Настройки комнаты (для хоста)"
+                      textSize = 22f
+                      setTextColor(Color.WHITE)
+                  })
+                  root.addView(TextView(this).apply {
+                      text = "Отмечай галочкой только то, что хочешь менять. Остальное игра оставит как есть. " +
+                          "Изменения попадают в игру при «Создать / обновить копию», применяются, когда ты создаёшь комнату."
+                      textSize = 13f
+                      setTextColor(Color.LTGRAY)
+                      setPadding(0, dp(8), 0, dp(12))
+                  })
+
+                  for (item in HostSettings.items) {
+                      val line = LinearLayout(this).apply {
+                          orientation = LinearLayout.HORIZONTAL
+                          setPadding(0, dp(2), 0, dp(2))
+                      }
+                      val check = CheckBox(this).apply {
+                          text = item.label
+                          textSize = 14f
+                          setTextColor(Color.WHITE)
+                          isChecked = HostSettings.isOn(this@SettingsActivity, item.key)
+                      }
+                      line.addView(check, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+                      var input: EditText? = null
+                      var sw: Switch? = null
+                      if (item.type == 'B') {
+                          sw = Switch(this).apply {
+                              isChecked = HostSettings.value(this@SettingsActivity, item) == "1"
+                          }
+                          line.addView(sw)
+                      } else {
+                          input = EditText(this).apply {
+                              setText(HostSettings.value(this@SettingsActivity, item))
+                              setTextColor(Color.WHITE)
+                              setHintTextColor(Color.GRAY)
+                              textSize = 14f
+                              inputType = if (item.type == 'F') {
+                                  InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                              } else {
+                                  InputType.TYPE_CLASS_NUMBER
+                              }
+                          }
+                          line.addView(input, LinearLayout.LayoutParams(dp(90), ViewGroup.LayoutParams.WRAP_CONTENT))
+                      }
+                      root.addView(line)
+                      rows.add(Row(item, check, input, sw))
+                  }
+
+                  root.addView(Button(this).apply {
+                      text = "Сохранить"
+                      setOnClickListener {
+                          save()
+                          Toast.makeText(this@SettingsActivity, "Сохранено. Пересоздай копию, чтобы применить.", Toast.LENGTH_LONG).show()
+                      }
+                  })
+                  root.addView(Button(this).apply {
+                      text = "Сбросить всё"
+                      setOnClickListener {
+                          HostSettings.resetAll(this@SettingsActivity)
+                          recreate()
+                      }
+                  })
+
+                  setContentView(ScrollView(this).apply {
+                      setBackgroundColor(Color.parseColor("#121212"))
+                      addView(root, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                  })
+              }
+
+              private fun save() {
+                  for (r in rows) {
+                      val value = if (r.sw != null) {
+                          if (r.sw.isChecked) "1" else "0"
+                      } else {
+                          r.input?.text?.toString() ?: ""
+                      }
+                      HostSettings.save(this, r.item.key, r.check.isChecked, value)
+                  }
+                  Logger.log("Настройки комнаты сохранены")
+              }
+
+              override fun onPause() {
+                  save()
+                  super.onPause()
+              }
+          }
+          EOF_17
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/Signer.kt)
-          cat > app/src/main/java/dev/mylauncher/Signer.kt <<'EOF_16'
+          cat > app/src/main/java/dev/mylauncher/Signer.kt <<'EOF_18'
           package dev.mylauncher
 
           import android.util.Base64
@@ -1323,9 +1520,9 @@ jobs:
                       .sign()
               }
           }
-          EOF_16
+          EOF_18
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/hook/GameHook.java)
-          cat > app/src/main/java/dev/mylauncher/hook/GameHook.java <<'EOF_17'
+          cat > app/src/main/java/dev/mylauncher/hook/GameHook.java <<'EOF_19'
           package dev.mylauncher.hook;
 
           import android.app.Activity;
@@ -1450,28 +1647,28 @@ jobs:
                   }
               }
           }
-          EOF_17
+          EOF_19
           mkdir -p $(dirname build.gradle.kts)
-          cat > build.gradle.kts <<'EOF_18'
+          cat > build.gradle.kts <<'EOF_20'
           plugins {
               id("com.android.application") version "8.5.2" apply false
               id("org.jetbrains.kotlin.android") version "1.9.24" apply false
           }
-          EOF_18
+          EOF_20
           mkdir -p $(dirname gradle.properties)
-          cat > gradle.properties <<'EOF_19'
+          cat > gradle.properties <<'EOF_21'
           org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
           android.useAndroidX=true
           kotlin.code.style=official
-          EOF_19
+          EOF_21
           mkdir -p $(dirname native/host_mod.c)
-          cat > native/host_mod.c <<'EOF_20'
+          cat > native/host_mod.c <<'EOF_22'
           /*
-           * Мод v3 «host settings»: меняет настройку комнаты (перезарядку убийства) и просит игру
-           * разослать её всем игрокам. Работает только если ты хост.
-           * Заодно пишет в лог устройство нужных классов, чтобы можно было доработать мод по факту.
+           * Мод «host settings»: применяет настройки комнаты из файла host_settings.cfg
+           * (его создаёт лаунчер) и просит игру разослать их всем игрокам. Работает, только если ты хост.
            */
           #include <stdio.h>
+          #include <stdlib.h>
           #include <string.h>
 
           typedef void (*mlapi_log_fn)(const char *msg);
@@ -1484,6 +1681,7 @@ jobs:
           typedef const void *(*mlapi_find_method_fn)(const void *klass, const char *name, int argc);
           typedef void *(*mlapi_invoke_fn)(const void *method, void *obj, void **args);
           typedef void (*mlapi_dump_class_fn)(const void *klass);
+          typedef const char *(*mlapi_get_config_fn)(const char *key);
 
           typedef struct {
               int version;
@@ -1497,18 +1695,28 @@ jobs:
               mlapi_find_method_fn find_method;
               mlapi_invoke_fn invoke;
               mlapi_dump_class_fn dump_class;
+              mlapi_get_config_fn get_config;
           } MlApi;
 
-          #define TARGET_KILL_COOLDOWN 7.5f
+          /* Тип: F = float, I = int (4 байта), B = bool (1 байт). Размеры сверены по смещениям в логе игры. */
+          typedef struct { const char *key; char type; } Setting;
+          static const Setting SETTINGS[] = {
+              { "PlayerSpeedMod", 'F' }, { "CrewLightMod", 'F' }, { "ImpostorLightMod", 'F' }, { "KillCooldown", 'F' },
+              { "KillDistance", 'I' }, { "NumCommonTasks", 'I' }, { "NumLongTasks", 'I' }, { "NumShortTasks", 'I' },
+              { "NumEmergencyMeetings", 'I' }, { "EmergencyCooldown", 'I' }, { "DiscussionTime", 'I' },
+              { "VotingTime", 'I' }, { "NumImpostors", 'I' },
+              { "GhostsDoTasks", 'B' }, { "ConfirmImpostor", 'B' }, { "VisualTasks", 'B' }, { "AnonymousVotes", 'B' },
+          };
+          #define SETTINGS_COUNT ((int) (sizeof(SETTINGS) / sizeof(SETTINGS[0])))
 
           static const void *g_cGameOptionsManager, *g_cGameManager, *g_cAmongUsClient;
           static int g_ready = 0;
-          static int g_dumped = 0;
           static int g_notHostLogged = 0;
-          static int g_waitLogged = 0;
+          static int g_foundLogged = 0;
+          static int g_waitTicks = 0;
+          static int g_dumpedClasses = 0;
           static void *g_lastOptions = 0;
 
-          /* Перебирает возможные имена статического поля-синглтона и возвращает первый найденный объект. */
           static void *get_instance(const MlApi *api, const void *klass, const char **usedName) {
               const char *names[] = { "<Instance>k__BackingField", "Instance", "instance", "<instance>k__BackingField", "_instance" };
               for (int i = 0; i < 5; i++) {
@@ -1521,10 +1729,6 @@ jobs:
               return 0;
           }
 
-          static int g_dumpedClasses = 0;   /* битовая маска: 1 = GameOptionsManager, 2 = AmongUsClient, 4 = GameManager */
-          static int g_waitTicks = 0;
-          static int g_foundLogged = 0;
-
           static void *read_ptr(void *obj, int offset) {
               return *(void **) ((char *) obj + offset);
           }
@@ -1532,30 +1736,66 @@ jobs:
           __attribute__((visibility("default")))
           void mylauncher_mod_init(const MlApi *api) {
               api->log("host mod: старт");
-              if (api->version < 3 || api->invoke == 0) {
-                  api->log("host mod: нужен API версии 3, мод отключён");
+              if (api->version < 4 || api->get_config == 0) {
+                  api->log("host mod: нужен API версии 4, мод отключён");
                   return;
               }
               g_cGameOptionsManager = api->find_class("", "GameOptionsManager");
               g_cGameManager = api->find_class("", "GameManager");
               g_cAmongUsClient = api->find_class("", "AmongUsClient");
-              char buf[200];
-              sprintf(buf, "host mod: классы GameOptionsManager=%s GameManager=%s AmongUsClient=%s",
-                      g_cGameOptionsManager ? "да" : "НЕТ",
-                      g_cGameManager ? "да" : "НЕТ",
-                      g_cAmongUsClient ? "да" : "НЕТ");
-              api->log(buf);
               g_ready = (g_cGameOptionsManager && g_cGameManager && g_cAmongUsClient);
+
+              int enabled = 0;
+              for (int i = 0; i < SETTINGS_COUNT; i++) {
+                  if (api->get_config(SETTINGS[i].key) != 0) enabled++;
+              }
+              char buf[200];
+              sprintf(buf, "host mod: классы найдены: %s; включённых настроек в файле: %d",
+                      g_ready ? "да" : "НЕТ", enabled);
+              api->log(buf);
               if (g_ready) api->log("host mod: готов. Создай комнату (стань хостом) и зайди в лобби.");
           }
 
-          /* Возвращает 1, если мы хост. -1, если не удалось определить. */
           static int am_host(const MlApi *api, void *client) {
               const void *m = api->find_method(g_cAmongUsClient, "get_AmHost", 0);
               if (m == 0) return -1;
               void *boxed = api->invoke(m, client, 0);
               if (boxed == 0) return -1;
               return *(unsigned char *) ((char *) boxed + 16) ? 1 : 0;
+          }
+
+          /* Применяет одну настройку. Возвращает 1, если значение записано. */
+          static int apply_setting(const MlApi *api, const void *optsClass, void *opts, const Setting *st, const char *value) {
+              const void *f = api->find_field(optsClass, st->key);
+              if (f == 0) {
+                  char alt[96];
+                  sprintf(alt, "<%s>k__BackingField", st->key);
+                  f = api->find_field(optsClass, alt);
+              }
+              char buf[200];
+              if (f == 0) {
+                  sprintf(buf, "host mod: поле %s не найдено в классе, пропускаю", st->key);
+                  api->log(buf);
+                  return 0;
+              }
+              int off = api->field_offset(f);
+              char *p = (char *) opts + off;
+
+              if (st->type == 'F') {
+                  float v = (float) atof(value);
+                  sprintf(buf, "host mod: %s: было %.2f, стало %.2f", st->key, *(float *) p, v);
+                  *(float *) p = v;
+              } else if (st->type == 'I') {
+                  int v = atoi(value);
+                  sprintf(buf, "host mod: %s: было %d, стало %d", st->key, *(int *) p, v);
+                  *(int *) p = v;
+              } else {
+                  int v = atoi(value) != 0 ? 1 : 0;
+                  sprintf(buf, "host mod: %s: было %d, стало %d", st->key, *(unsigned char *) p, v);
+                  *(unsigned char *) p = (unsigned char) v;
+              }
+              api->log(buf);
+              return 1;
           }
 
           __attribute__((visibility("default")))
@@ -1567,27 +1807,15 @@ jobs:
               void *client = get_instance(api, g_cAmongUsClient, &nameC);
               void *gm = get_instance(api, g_cGameManager, &nameG);
               if (manager == 0 || client == 0 || gm == 0) {
-                  /* Раз в ~30 секунд сообщаем, чего именно не хватает; устройство таких классов выводим один раз. */
-                  if (g_waitTicks % 300 == 0) {
-                      char wbuf[220];
-                      sprintf(wbuf, "host mod: жду. GameOptionsManager=%s, AmongUsClient=%s, GameManager=%s",
-                              manager ? "есть" : "НЕТ", client ? "есть" : "НЕТ", gm ? "есть" : "НЕТ");
-                      api->log(wbuf);
-                  }
                   g_waitTicks++;
-                  if (g_waitTicks > 50) { /* ~5 секунд ожидания: если всё ещё нет, показываем устройство классов */
-                      if (!manager && !(g_dumpedClasses & 1)) { g_dumpedClasses |= 1; api->dump_class(g_cGameOptionsManager); }
-                      if (!client && !(g_dumpedClasses & 2)) { g_dumpedClasses |= 2; api->dump_class(g_cAmongUsClient); }
-                      if (!gm && !(g_dumpedClasses & 4) && g_waitTicks > 300) { g_dumpedClasses |= 4; api->dump_class(g_cGameManager); }
+                  if (g_waitTicks == 1 || g_waitTicks % 600 == 0) {
+                      api->log("host mod: комнаты ещё нет, жду (создай комнату и зайди в лобби)");
                   }
                   return;
               }
               if (!g_foundLogged) {
                   g_foundLogged = 1;
-                  char fbuf[240];
-                  sprintf(fbuf, "host mod: найдены Instance: GameOptionsManager через %s, AmongUsClient через %s, GameManager через %s",
-                          nameM, nameC, nameG);
-                  api->log(fbuf);
+                  api->log("host mod: комната найдена");
               }
 
               int host = am_host(api, client);
@@ -1600,76 +1828,55 @@ jobs:
                   return;
               }
 
-              /* Ищем объект текущих настроек: имя поля заранее не известно, перебираем варианты. */
-              const char *names[] = { "currentNormalGameOptions", "currentGameOptions", "normalGameOptions" };
               void *opts = 0;
-              const char *usedName = 0;
-              for (int i = 0; i < 3 && opts == 0; i++) {
-                  const void *f = api->find_field(g_cGameOptionsManager, names[i]);
-                  if (f == 0) continue;
-                  int off = api->field_offset(f);
-                  if (off < 0) continue;
-                  void *candidate = read_ptr(manager, off);
-                  if (candidate != 0) { opts = candidate; usedName = names[i]; }
-              }
-
-              if (!g_dumped) {
-                  g_dumped = 1;
-                  api->dump_class(g_cGameOptionsManager);
-                  api->dump_class(api->get_object_class(gm));
-                  if (opts != 0) api->dump_class(api->get_object_class(opts));
-              }
-
-              if (opts == 0) {
-                  api->log("host mod: объект настроек не найден (смотри DUMP выше)");
-                  return;
-              }
-              if (opts == g_lastOptions) return; /* уже применили для этой комнаты */
+              const void *fOpts = api->find_field(g_cGameOptionsManager, "currentNormalGameOptions");
+              if (fOpts != 0) opts = read_ptr(manager, api->field_offset(fOpts));
+              if (opts == 0) return;
+              if (opts == g_lastOptions) return; /* для этой комнаты уже применили */
 
               const void *optsClass = api->get_object_class(opts);
               char buf[240];
-              sprintf(buf, "host mod: настройки найдены через поле %s, класс %s", usedName, api->class_name(optsClass));
+              sprintf(buf, "host mod: применяю настройки, класс %s", api->class_name(optsClass));
               api->log(buf);
 
-              const void *fKill = api->find_field(optsClass, "KillCooldown");
-              if (fKill == 0) fKill = api->find_field(optsClass, "<KillCooldown>k__BackingField");
-              if (fKill == 0) {
-                  api->log("host mod: поле KillCooldown не найдено в этом классе (смотри DUMP выше)");
-                  g_lastOptions = opts;
+              int applied = 0;
+              for (int i = 0; i < SETTINGS_COUNT; i++) {
+                  const char *value = api->get_config(SETTINGS[i].key);
+                  if (value == 0 || value[0] == 0) continue;
+                  applied += apply_setting(api, optsClass, opts, &SETTINGS[i], value);
+              }
+              g_lastOptions = opts;
+
+              if (applied == 0) {
+                  api->log("host mod: ни одна настройка не включена в лаунчере, ничего не меняю");
                   return;
               }
-              int off = api->field_offset(fKill);
-              float *kill = (float *) ((char *) opts + off);
-              sprintf(buf, "host mod: KillCooldown смещение %d, сейчас %.2f, ставлю %.2f", off, *kill, TARGET_KILL_COOLDOWN);
-              api->log(buf);
-              *kill = TARGET_KILL_COOLDOWN;
 
               /* Просим игру разослать настройки: GameManager.LogicOptions.SyncOptions() */
               const void *fLogic = api->find_field(g_cGameManager, "<LogicOptions>k__BackingField");
               if (fLogic == 0) fLogic = api->find_field(g_cGameManager, "LogicOptions");
               if (fLogic == 0) {
                   api->log("host mod: поле LogicOptions не найдено, рассылка не выполнена");
-                  g_lastOptions = opts;
                   return;
               }
               void *logic = read_ptr(gm, api->field_offset(fLogic));
               if (logic == 0) {
                   api->log("host mod: LogicOptions пока пуст, попробую позже");
+                  g_lastOptions = 0;
                   return;
               }
               const void *sync = api->find_method(api->get_object_class(logic), "SyncOptions", 0);
               if (sync == 0) {
                   api->log("host mod: метод SyncOptions не найден, рассылка не выполнена");
-                  g_lastOptions = opts;
                   return;
               }
               api->invoke(sync, logic, 0);
-              api->log("host mod: SyncOptions вызван. Открой настройки комнаты и проверь перезарядку убийства.");
-              g_lastOptions = opts;
+              sprintf(buf, "host mod: применено настроек: %d, SyncOptions вызван. Проверь настройки комнаты.", applied);
+              api->log(buf);
           }
-          EOF_20
+          EOF_22
           mkdir -p $(dirname native/proxy.c)
-          cat > native/proxy.c <<'EOF_21'
+          cat > native/proxy.c <<'EOF_23'
           #include <jni.h>
           #include <dlfcn.h>
           #include <string.h>
@@ -1964,6 +2171,7 @@ jobs:
           typedef const void *(*mlapi_find_method_fn)(const void *klass, const char *name, int argc);
           typedef void *(*mlapi_invoke_fn)(const void *method, void *obj, void **args);
           typedef void (*mlapi_dump_class_fn)(const void *klass);
+          typedef const char *(*mlapi_get_config_fn)(const char *key);
 
           typedef struct {
               int version;
@@ -1977,6 +2185,7 @@ jobs:
               mlapi_find_method_fn find_method;
               mlapi_invoke_fn invoke;
               mlapi_dump_class_fn dump_class;
+              mlapi_get_config_fn get_config;               /* v4: значения из файлов *.cfg рядом с модами */
           } MlApi;
 
           typedef void (*mod_init_fn)(const MlApi *api);
@@ -1986,7 +2195,47 @@ jobs:
           static mod_tick_fn g_ticks[16];
           static int g_tick_count = 0;
 
-          /* Достаёт .so-моды из assets/mods/ внутри APK и запускает каждый. */
+          /* --- Настройки из файлов *.cfg (строки вида ключ=значение) --- */
+          static char g_cfg_keys[64][48];
+          static char g_cfg_vals[64][48];
+          static int g_cfg_count = 0;
+
+          static int ends_with(const char *str, const char *suffix) {
+              size_t a = strlen(str), b = strlen(suffix);
+              return a >= b && strcmp(str + a - b, suffix) == 0;
+          }
+
+          static void parse_cfg(const char *buf, size_t len) {
+              size_t i = 0;
+              while (i < len && g_cfg_count < 64) {
+                  size_t ls = i;
+                  while (i < len && buf[i] != '\n') i++;
+                  size_t le = i;
+                  if (i < len) i++;
+                  while (le > ls && (buf[le - 1] == '\r' || buf[le - 1] == ' ')) le--;
+                  if (le <= ls || buf[ls] == '#') continue;
+                  size_t eq = ls;
+                  while (eq < le && buf[eq] != '=') eq++;
+                  if (eq >= le) continue;
+                  size_t kl = eq - ls;
+                  size_t vl = le - eq - 1;
+                  if (kl == 0 || kl >= 47 || vl >= 47) continue;
+                  memcpy(g_cfg_keys[g_cfg_count], buf + ls, kl);
+                  g_cfg_keys[g_cfg_count][kl] = 0;
+                  memcpy(g_cfg_vals[g_cfg_count], buf + eq + 1, vl);
+                  g_cfg_vals[g_cfg_count][vl] = 0;
+                  g_cfg_count++;
+              }
+          }
+
+          static const char *api_get_config(const char *key) {
+              for (int i = 0; i < g_cfg_count; i++) {
+                  if (strcmp(g_cfg_keys[i], key) == 0) return g_cfg_vals[i];
+              }
+              return NULL;
+          }
+
+          /* Достаёт файлы из assets/mods/ внутри APK: настройки (.cfg) читает, моды (.so) запускает. */
           static void load_mods(JNIEnv *env, jobject app) {
               jclass ctxCls = (*env)->GetObjectClass(env, app);
               jmethodID getAssets = (*env)->GetMethodID(env, ctxCls, "getAssets", "()Landroid/content/res/AssetManager;");
@@ -2013,54 +2262,74 @@ jobs:
               AAssetDir *dir = AAssetManager_openDir(mgr, "mods");
               if (dir == NULL) { api_log("папка assets/mods отсутствует в APK"); return; }
 
+              /* Проход 1: достаём все файлы, читаем настройки, запоминаем имена модов. */
+              char soNames[32][128];
+              int soCount = 0;
               const char *fname;
-              int modCount = 0;
               while ((fname = AAssetDir_getNextFileName(dir)) != NULL) {
                   char assetPath[300];
                   snprintf(assetPath, sizeof(assetPath), "mods/%s", fname);
                   AAsset *asset = AAssetManager_open(mgr, assetPath, AASSET_MODE_BUFFER);
                   if (asset == NULL) continue;
 
+                  const void *buf = AAsset_getBuffer(asset);
+                  off_t len = AAsset_getLength(asset);
                   char outPath[700];
                   snprintf(outPath, sizeof(outPath), "%s/%s", modsDir, fname);
                   FILE *out = fopen(outPath, "wb");
                   if (out != NULL) {
-                      off_t len = AAsset_getLength(asset);
-                      const void *buf = AAsset_getBuffer(asset);
                       if (buf != NULL) fwrite(buf, 1, (size_t) len, out);
                       fclose(out);
                   }
+                  if (buf != NULL && ends_with(fname, ".cfg")) {
+                      parse_cfg((const char *) buf, (size_t) len);
+                      char m[200];
+                      snprintf(m, sizeof(m), "настройки из %s прочитаны, значений всего: %d", fname, g_cfg_count);
+                      api_log(m);
+                  }
                   AAsset_close(asset);
 
+                  if (ends_with(fname, ".so") && soCount < 32) {
+                      snprintf(soNames[soCount++], sizeof(soNames[0]), "%s", fname);
+                  }
+              }
+              AAssetDir_close(dir);
+
+              g_api.version = 4;
+              g_api.log = api_log;
+              g_api.find_class = api_find_class;
+              g_api.find_field = api_find_field;
+              g_api.field_offset = api_field_offset;
+              g_api.get_static_object = api_get_static_object;
+              g_api.get_object_class = api_get_object_class;
+              g_api.class_name = api_class_name;
+              g_api.find_method = api_find_method;
+              g_api.invoke = api_invoke;
+              g_api.dump_class = api_dump_class;
+              g_api.get_config = api_get_config;
+
+              /* Проход 2: запускаем моды. */
+              int modCount = 0;
+              for (int i = 0; i < soCount; i++) {
+                  char outPath[700];
+                  snprintf(outPath, sizeof(outPath), "%s/%s", modsDir, soNames[i]);
                   void *h = dlopen(outPath, RTLD_NOW);
                   if (h == NULL) {
                       char msg[400];
-                      snprintf(msg, sizeof(msg), "мод %s не загрузился: %s", fname, dlerror());
+                      snprintf(msg, sizeof(msg), "мод %s не загрузился: %s", soNames[i], dlerror());
                       api_log(msg);
                       continue;
                   }
                   mod_init_fn init = (mod_init_fn) dlsym(h, "mylauncher_mod_init");
                   if (init == NULL) {
                       char msg[300];
-                      snprintf(msg, sizeof(msg), "мод %s: нет функции mylauncher_mod_init", fname);
+                      snprintf(msg, sizeof(msg), "мод %s: нет функции mylauncher_mod_init", soNames[i]);
                       api_log(msg);
                       continue;
                   }
                   char msg[300];
-                  snprintf(msg, sizeof(msg), "запускаю мод: %s", fname);
+                  snprintf(msg, sizeof(msg), "запускаю мод: %s", soNames[i]);
                   api_log(msg);
-
-                  g_api.version = 3;
-                  g_api.log = api_log;
-                  g_api.find_class = api_find_class;
-                  g_api.find_field = api_find_field;
-                  g_api.field_offset = api_field_offset;
-                  g_api.get_static_object = api_get_static_object;
-                  g_api.get_object_class = api_get_object_class;
-                  g_api.class_name = api_class_name;
-                  g_api.find_method = api_find_method;
-                  g_api.invoke = api_invoke;
-                  g_api.dump_class = api_dump_class;
                   init(&g_api);
 
                   mod_tick_fn tick = (mod_tick_fn) dlsym(h, "mylauncher_mod_tick");
@@ -2070,7 +2339,6 @@ jobs:
                   }
                   modCount++;
               }
-              AAssetDir_close(dir);
 
               char summary[100];
               snprintf(summary, sizeof(summary), "загрузка модов завершена, запущено: %d", modCount);
@@ -2231,9 +2499,9 @@ jobs:
 
               return version;
           }
-          EOF_21
+          EOF_23
           mkdir -p $(dirname settings.gradle.kts)
-          cat > settings.gradle.kts <<'EOF_22'
+          cat > settings.gradle.kts <<'EOF_24'
           pluginManagement {
               repositories {
                   google()
@@ -2250,7 +2518,7 @@ jobs:
           }
           rootProject.name = "MyLauncher"
           include(":app")
-          EOF_22
+          EOF_24
 
       - name: Build proxy library
         run: |
