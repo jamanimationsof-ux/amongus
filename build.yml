@@ -98,6 +98,7 @@ jobs:
                   </activity>
 
                   <activity android:name=".LogActivity" />
+                  <activity android:name=".SettingsActivity" />
 
                   <receiver
                       android:name=".InstallReceiver"
@@ -522,15 +523,20 @@ jobs:
                   }
                   Logger.log("Путь лаунчера для хука: " + ctx.applicationInfo.sourceDir)
 
-                  // Пробный мод v1: лежит в assets самого лаунчера, встраиваем его в копию игры.
-                  val demoMod = try {
-                      ctx.assets.open("mods/demo_mod.so").use { it.readBytes() }
+                  // Встроенные моды лежат в assets самого лаунчера; кладём все в копию игры.
+                  val extraMap = LinkedHashMap<String, ByteArray>()
+                  try {
+                      for (name in ctx.assets.list("mods") ?: emptyArray()) {
+                          extraMap["assets/mods/" + name] = ctx.assets.open("mods/" + name).use { it.readBytes() }
+                          Logger.log("Мод для встраивания: " + name)
+                      }
                   } catch (e: Exception) {
-                      say("Нет пробного мода в лаунчере: $e")
-                      null
+                      say("Не удалось прочитать встроенные моды: " + e)
                   }
-                  val extraAssets: Map<String, ByteArray>? =
-                      if (demoMod != null) mapOf("assets/mods/demo_mod.so" to demoMod) else null
+                  val cfg = HostSettings.buildConfig(ctx)
+                  extraMap["assets/mods/host_settings.cfg"] = cfg.toByteArray()
+                  Logger.log("Файл настроек для копии:\n" + cfg)
+                  val extraAssets: Map<String, ByteArray>? = extraMap
 
                   val work = File(ctx.filesDir, "clone")
                   work.deleteRecursively()
@@ -669,8 +675,124 @@ jobs:
               }
           }
           EOF_7
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/HostSettings.kt)
+          cat > app/src/main/java/dev/mylauncher/HostSettings.kt <<'EOF_8'
+          package dev.mylauncher
+
+          import android.content.Context
+
+          /** Список настроек, которые мод может поменять, и их сохранение в лаунчере. */
+          object HostSettings {
+              // type: F = дробное число, I = целое, B = переключатель,
+              //       R = роль (два числа: количество, шанс %), S = выбор из списка, H = заголовок раздела
+              class Item(
+                  val key: String,
+                  val label: String,
+                  val type: Char,
+                  val hint: String,
+                  val options: List<Pair<String, String>>? = null
+              )
+
+              private val roleChoices = listOf(
+                  "Crewmate" to "Член экипажа (Crewmate)",
+                  "Impostor" to "Предатель (Impostor)",
+                  "Scientist" to "Учёный (Scientist)",
+                  "Engineer" to "Инженер (Engineer)",
+                  "Shapeshifter" to "Оборотень (Shapeshifter)",
+                  "GuardianAngel" to "Ангел-хранитель (GuardianAngel)",
+                  "Noisemaker" to "Noisemaker",
+                  "Tracker" to "Tracker",
+                  "Phantom" to "Phantom",
+                  "Detective" to "Detective",
+                  "Viper" to "Viper"
+              )
+
+              val items = listOf(
+                  Item("_h1", "Настройки комнаты", 'H', ""),
+                  Item("PlayerSpeedMod", "Скорость игроков (×)", 'F', "1.0"),
+                  Item("CrewLightMod", "Обзор команды (×)", 'F', "1.0"),
+                  Item("ImpostorLightMod", "Обзор предателей (×)", 'F', "1.5"),
+                  Item("KillCooldown", "Перезарядка убийства (с)", 'F', "30"),
+                  Item("KillDistance", "Дистанция убийства (0, 1 или 2)", 'I', "1"),
+                  Item("NumCommonTasks", "Общих заданий", 'I', "1"),
+                  Item("NumLongTasks", "Длинных заданий", 'I', "1"),
+                  Item("NumShortTasks", "Коротких заданий", 'I', "2"),
+                  Item("NumEmergencyMeetings", "Экстренных собраний на игрока", 'I', "1"),
+                  Item("EmergencyCooldown", "Перезарядка собраний (с)", 'I', "15"),
+                  Item("DiscussionTime", "Время обсуждения (с)", 'I', "15"),
+                  Item("VotingTime", "Время голосования (с, 0 = без лимита)", 'I', "120"),
+                  Item("NumImpostors", "Количество предателей", 'I', "1"),
+                  Item("GhostsDoTasks", "Призраки делают задания", 'B', "1"),
+                  Item("ConfirmImpostor", "Показывать роль изгнанного", 'B', "0"),
+                  Item("VisualTasks", "Визуальные задания", 'B', "1"),
+                  Item("AnonymousVotes", "Анонимное голосование", 'B', "0"),
+
+                  Item("_h2", "Роли: количество и шанс в % (через запятую)", 'H', ""),
+                  Item("Role_Scientist", "Учёный (Scientist)", 'R', "1,100"),
+                  Item("Role_Engineer", "Инженер (Engineer)", 'R', "1,100"),
+                  Item("Role_GuardianAngel", "Ангел-хранитель (GuardianAngel)", 'R', "1,100"),
+                  Item("Role_Shapeshifter", "Оборотень (Shapeshifter)", 'R', "1,100"),
+                  Item("Role_Noisemaker", "Noisemaker", 'R', "1,100"),
+                  Item("Role_Tracker", "Tracker", 'R', "1,100"),
+                  Item("Role_Phantom", "Phantom", 'R', "1,100"),
+                  Item("Role_Detective", "Detective", 'R', "1,100"),
+                  Item("Role_Viper", "Viper", 'R', "1,100"),
+
+                  Item("_h3", "Для проверок (только хост)", 'H', ""),
+                  Item("SoloStart", "Запускать партию в одиночку", 'B', "1"),
+                  Item("NoGameEnd", "Не завершать партию автоматически", 'B', "1"),
+                  Item("ForceRoleSelf", "Назначить себе роль после старта", 'S', "Impostor", roleChoices)
+              )
+
+              fun prefs(ctx: Context) = ctx.getSharedPreferences("host_settings", Context.MODE_PRIVATE)
+
+              fun isOn(ctx: Context, key: String) = prefs(ctx).getBoolean("on_$key", false)
+
+              fun value(ctx: Context, item: Item): String = prefs(ctx).getString("val_" + item.key, item.hint) ?: item.hint
+
+              fun save(ctx: Context, key: String, on: Boolean, value: String) {
+                  prefs(ctx).edit().putBoolean("on_$key", on).putString("val_$key", value).apply()
+              }
+
+              fun resetAll(ctx: Context) {
+                  prefs(ctx).edit().clear().apply()
+              }
+
+              private fun nonNegInt(s: String): Int? {
+                  val n = s.trim().toIntOrNull() ?: s.trim().replace(',', '.').toFloatOrNull()?.toInt()
+                  return n?.let { if (it < 0) 0 else it }
+              }
+
+              /** Текст файла настроек для копии игры: только включённые пункты, строки вида ключ=значение. */
+              fun buildConfig(ctx: Context): String {
+                  val sb = StringBuilder("# создано лаунчером\n")
+                  for (item in items) {
+                      if (item.type == 'H' || !isOn(ctx, item.key)) continue
+                      val raw = value(ctx, item).trim()
+                      val v: String? = when (item.type) {
+                          'F' -> raw.replace(',', '.').toFloatOrNull()?.let { if (it < 0f) 0f else it }?.toString()
+                          'I' -> nonNegInt(raw)?.toString()
+                          'R' -> {
+                              val parts = raw.split(',')
+                              val count = if (parts.size == 2) nonNegInt(parts[0]) else null
+                              val chance = if (parts.size == 2) nonNegInt(parts[1]) else null
+                              if (count != null && chance != null) count.toString() + "," + minOf(chance, 100) else null
+                          }
+                          'S' -> if (item.options?.any { it.first == raw } == true) raw else null
+                          else -> if (raw == "1") "1" else "0"
+                      }
+                      if (v == null) {
+                          Logger.log("Настройка " + item.key + ": некорректное значение '" + raw + "', пропущена")
+                          continue
+                      }
+                      sb.append(item.key).append('=').append(v).append('\n')
+                  }
+                  return sb.toString()
+              }
+          }
+          EOF_8
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/Il2CppProbe.kt)
-          cat > app/src/main/java/dev/mylauncher/Il2CppProbe.kt <<'EOF_8'
+          cat > app/src/main/java/dev/mylauncher/Il2CppProbe.kt <<'EOF_9'
           package dev.mylauncher
 
           import android.content.Context
@@ -837,9 +959,9 @@ jobs:
                   }
               }
           }
-          EOF_8
+          EOF_9
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/InstallReceiver.kt)
-          cat > app/src/main/java/dev/mylauncher/InstallReceiver.kt <<'EOF_9'
+          cat > app/src/main/java/dev/mylauncher/InstallReceiver.kt <<'EOF_10'
           package dev.mylauncher
 
           import android.content.BroadcastReceiver
@@ -867,9 +989,9 @@ jobs:
                   }
               }
           }
-          EOF_9
+          EOF_10
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/Keys.kt)
-          cat > app/src/main/java/dev/mylauncher/Keys.kt <<'EOF_10'
+          cat > app/src/main/java/dev/mylauncher/Keys.kt <<'EOF_11'
           package dev.mylauncher
 
           // Ключ подписи для копии игры (генерируется один раз, только для этого проекта).
@@ -877,9 +999,9 @@ jobs:
               const val PRIVATE_PKCS8 = "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCRfG/Gc0y6MS123U925zSZqgRnunjE2IghVQbhPAOIjE7H+eIhiElu5SryOtFtySeeOQe/j42g9T8IcdOEtVioylmHJu2tTEWfx0cqPCeArXXBZrFEDf8kj/KbcivnuNSAYkpcNBN/xXW2cqlxp/dCR+B8Gwhjr718FaGYaaZ85XbGUCPs5RNZaq1y8L5MJEMmKmveTfuoF3PWtS+dEQs2l+GBMVrh89nDPx/4afj3E182gGXVHD3Jj+bFUqYTZ6zmRAyX6IAyhv9v2rq5f0S4neGEW/9uOzo6iLtyXOH82qTVZEpe2LAlrjDAalTDkQGICT6yFtJv85RN/Zf7XjoZAgMBAAECggEABMg7aTO+UbHls3dRRHCBRjE4/EZzORgSbXMzr3oRdjyBS9vpPb6AdACltPR9R2eg72VsFEdiosNz0OR1g/JtNP1u58ritv/IwBiOBcqYQhoM+aKwubK7y+kV91uq4jf2UoCWUQDaEc14cdsM3qktimjZJD1688IvbzzwNxWt88yPR3fgYkJeHtkL0Wi82mdGTPV0oI8tGvWqPk6LjflR0CwqtgvL175PrjXhdzJiMeJCC+fgLswLu3actNxBEZETs/GEY8zTGyEuomy7jDZf5kYE22f8mPY4iy8elQhGTGhEISlm6+udDsx/k4xl79epbp4rMBm9HJhJstDNI4iyKQKBgQDH3++e4txRbBRa1MTLW/dId6rV6e+wrCfpWQX+AidZALAYvC6jCZ2Of54ah+8MqU4pVuS4Nj9UMDQwIRP5zpd38Xo824y6yefksujWpU+DQGof+f1Y61lHTob9TM2qvMPkSmRNkyTMKPxVrWrn4K60q80s09TevWKesTq6LJxXfQKBgQC6VsCxd9FrWIifNqh+JbJOj6nqWAt8jGRmv/gxaob8KXbAE+IpXQ0QyztEe0lqONoo0wvOpSjarxcFxfCSVS2zDFNpDpfymyb/NvJaQpfTl26XFzfq7MmuGejMPqsCgfNkzzvnwdof6q8uBnanhUeeUtsUX8xqAJyNuDzs/vLHzQKBgFlmFyZo8ARXJC+QVUlkJBG8vKObVAMgrWVY1S5Mxk6v2RPnL7Dqvxcai5vwSwLNw1EINZsTYHYGbYFNekLUnbkfP/5ycNqnLlqDj1Nac1sQd6c/yIp6Ed+sBwLK1H7WmYPFpmFwPBg5CMxFmbiHLX1QDqBLSz4pVTAHs23MQE19AoGBAKe7ia72TROU2T6AJAGRi0S+e1QQNx7A/WukaBSLcMCxzkwuWcmkEivI1Sva0oYEcRSIjTtRXkoji9TNjbUbaYyfjsGluk9PLDZVzqhDA4oa6RimdNZKmWzXs7+Otb8HHQHkrWb8D43lYhVLCinXhlVU/hID/ex5anMDogwvnnkNAoGBAJWDQL+Au+BA+aTtU9/+Dd7DcSi1E41X90ENxZKJFrHBo2eOnUEY469DdM8+ZugvxDjYi5ucuhVE+0uD0BqGcJOSdscUNZJqIJ8yZrKTmyI2nH3uJuLUKiV42iTnEsFNhfv4bk7oC471elDgIQBT78wTCOOZqL32JosBnBRz/UwI"
               const val CERT_X509 = "MIIDQzCCAiugAwIBAgIUJtl3xEfHRTyz5ohrxe92wDcNOaswDQYJKoZIhvcNAQELBQAwMDEZMBcGA1UEAwwQTXlMYXVuY2hlciBDbG9uZTETMBEGA1UECgwKTXlMYXVuY2hlcjAgFw0yNjExMjkxMTEyMzlaGA8yMDc2MTExNjExMTIzOVowMDEZMBcGA1UEAwwQTXlMYXVuY2hlciBDbG9uZTETMBEGA1UECgwKTXlMYXVuY2hlcjCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAJF8b8ZzTLoxLXbdT3bnNJmqBGe6eMTYiCFVBuE8A4iMTsf54iGISW7lKvI60W3JJ545B7+PjaD1Pwhx04S1WKjKWYcm7a1MRZ/HRyo8J4CtdcFmsUQN/ySP8ptyK+e41IBiSlw0E3/FdbZyqXGn90JH4HwbCGOvvXwVoZhppnzldsZQI+zlE1lqrXLwvkwkQyYqa95N+6gXc9a1L50RCzaX4YExWuHz2cM/H/hp+PcTXzaAZdUcPcmP5sVSphNnrOZEDJfogDKG/2/aurl/RLid4YRb/247OjqIu3Jc4fzapNVkSl7YsCWuMMBqVMORAYgJPrIW0m/zlE39l/teOhkCAwEAAaNTMFEwHQYDVR0OBBYEFALRj2To1hk85BR920v557tsF8RZMB8GA1UdIwQYMBaAFALRj2To1hk85BR920v557tsF8RZMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEBAAA4mihVm18OMlZfAHccIv6aQ3CjMwf4DeRCov7jkEaW7ikH40wS6RmEDXM2xfLZ9zjp9bTzzrEVrLWnKTr/E7grOcNxFz3x9xbMJJpexdeR0lBvzO4YxTxyFRlVoPdu1ddcPjfjgnEGDicVigSRRkZN6+gXlfRJL1PQ/oCXJkwTZrOTbLcdc84j02xqW9rVJhG9BSv/JZxLJrA44JIVRMHUciSLFkXqWzmtNKiUfi4dfPTE1nNW8i1rMbVXjPjKUHYhxQ5EQe6BnVMJO05hVrTsi7eevdPC0GJb5IE1u0TfqhEznsGEEC+/eLKWM0zwEUQ50exlce9nnjViUCrVfrw="
           }
-          EOF_10
+          EOF_11
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/LogActivity.kt)
-          cat > app/src/main/java/dev/mylauncher/LogActivity.kt <<'EOF_11'
+          cat > app/src/main/java/dev/mylauncher/LogActivity.kt <<'EOF_12'
           package dev.mylauncher
 
           import android.app.Activity
@@ -942,9 +1064,9 @@ jobs:
                   setContentView(root)
               }
           }
-          EOF_11
+          EOF_12
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/LogReceiver.kt)
-          cat > app/src/main/java/dev/mylauncher/LogReceiver.kt <<'EOF_12'
+          cat > app/src/main/java/dev/mylauncher/LogReceiver.kt <<'EOF_13'
           package dev.mylauncher
 
           import android.content.BroadcastReceiver
@@ -959,9 +1081,9 @@ jobs:
                   Logger.log("[ИГРА] $msg")
               }
           }
-          EOF_12
+          EOF_13
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/Logger.kt)
-          cat > app/src/main/java/dev/mylauncher/Logger.kt <<'EOF_13'
+          cat > app/src/main/java/dev/mylauncher/Logger.kt <<'EOF_14'
           package dev.mylauncher
 
           import android.content.Context
@@ -1008,9 +1130,9 @@ jobs:
                   }
               }
           }
-          EOF_13
+          EOF_14
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/MainActivity.kt)
-          cat > app/src/main/java/dev/mylauncher/MainActivity.kt <<'EOF_14'
+          cat > app/src/main/java/dev/mylauncher/MainActivity.kt <<'EOF_15'
           package dev.mylauncher
 
           import android.app.Activity
@@ -1069,6 +1191,9 @@ jobs:
 
                   root.addView(button("Запустить Among Us") { launchGame() })
                   root.addView(button("Добавить мод (файл)") { pickMod() })
+                  root.addView(button("Настройки комнаты (host)") {
+                      startActivity(Intent(this, SettingsActivity::class.java))
+                  })
                   root.addView(button("Проверить IL2CPP API") {
                       Thread {
                           Il2CppProbe.run(this) { }
@@ -1231,9 +1356,9 @@ jobs:
                   startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:" + Clone.NEW_PKG)))
               }
           }
-          EOF_14
+          EOF_15
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/ModStore.kt)
-          cat > app/src/main/java/dev/mylauncher/ModStore.kt <<'EOF_15'
+          cat > app/src/main/java/dev/mylauncher/ModStore.kt <<'EOF_16'
           package dev.mylauncher
 
           import android.content.Context
@@ -1289,9 +1414,179 @@ jobs:
                   Logger.log("Mod deleted: $name")
               }
           }
-          EOF_15
+          EOF_16
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/SettingsActivity.kt)
+          cat > app/src/main/java/dev/mylauncher/SettingsActivity.kt <<'EOF_17'
+          package dev.mylauncher
+
+          import android.app.Activity
+          import android.graphics.Color
+          import android.os.Bundle
+          import android.text.InputType
+          import android.view.ViewGroup
+          import android.widget.ArrayAdapter
+          import android.widget.Button
+          import android.widget.CheckBox
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.Spinner
+          import android.widget.Switch
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class SettingsActivity : Activity() {
+
+              private class Row(
+                  val item: HostSettings.Item,
+                  val check: CheckBox,
+                  val input: EditText?,
+                  val input2: EditText?,
+                  val sw: Switch?,
+                  val spinner: Spinner?
+              )
+
+              private val rows = ArrayList<Row>()
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun numberField(text: String, decimal: Boolean) = EditText(this).apply {
+                  setText(text)
+                  setTextColor(Color.WHITE)
+                  setHintTextColor(Color.GRAY)
+                  textSize = 14f
+                  inputType = if (decimal) {
+                      InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                  } else {
+                      InputType.TYPE_CLASS_NUMBER
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  Logger.init(this)
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(16), dp(24), dp(16), dp(24))
+                  }
+                  root.addView(TextView(this).apply {
+                      text = "Настройки хоста"
+                      textSize = 22f
+                      setTextColor(Color.WHITE)
+                  })
+                  root.addView(TextView(this).apply {
+                      text = "Отмечай галочкой только то, что хочешь менять, остальное игра оставит как есть. " +
+                          "Изменения попадают в игру при «Создать / обновить копию» и применяются, когда ты создаёшь комнату."
+                      textSize = 13f
+                      setTextColor(Color.LTGRAY)
+                      setPadding(0, dp(8), 0, dp(12))
+                  })
+
+                  for (item in HostSettings.items) {
+                      if (item.type == 'H') {
+                          root.addView(TextView(this).apply {
+                              text = item.label
+                              textSize = 16f
+                              setTextColor(Color.parseColor("#7FD6C2"))
+                              setPadding(0, dp(16), 0, dp(4))
+                          })
+                          continue
+                      }
+
+                      val line = LinearLayout(this).apply {
+                          orientation = LinearLayout.HORIZONTAL
+                          setPadding(0, dp(2), 0, dp(2))
+                      }
+                      val check = CheckBox(this).apply {
+                          text = item.label
+                          textSize = 14f
+                          setTextColor(Color.WHITE)
+                          isChecked = HostSettings.isOn(this@SettingsActivity, item.key)
+                      }
+                      line.addView(check, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+                      val saved = HostSettings.value(this, item)
+                      var input: EditText? = null
+                      var input2: EditText? = null
+                      var sw: Switch? = null
+                      var spinner: Spinner? = null
+                      when (item.type) {
+                          'B' -> {
+                              sw = Switch(this).apply { isChecked = saved == "1" }
+                              line.addView(sw)
+                          }
+                          'R' -> {
+                              val parts = saved.split(',')
+                              input = numberField(parts.getOrElse(0) { "1" }, false)
+                              input2 = numberField(parts.getOrElse(1) { "100" }, false)
+                              line.addView(input, LinearLayout.LayoutParams(dp(56), ViewGroup.LayoutParams.WRAP_CONTENT))
+                              line.addView(input2, LinearLayout.LayoutParams(dp(64), ViewGroup.LayoutParams.WRAP_CONTENT))
+                          }
+                          'S' -> {
+                              val opts = item.options ?: emptyList()
+                              spinner = Spinner(this).apply {
+                                  adapter = ArrayAdapter(
+                                      this@SettingsActivity, android.R.layout.simple_spinner_dropdown_item, opts.map { it.second }
+                                  )
+                                  setSelection(opts.indexOfFirst { it.first == saved }.coerceAtLeast(0))
+                              }
+                              line.addView(spinner, LinearLayout.LayoutParams(dp(170), ViewGroup.LayoutParams.WRAP_CONTENT))
+                          }
+                          else -> {
+                              input = numberField(saved, item.type == 'F')
+                              line.addView(input, LinearLayout.LayoutParams(dp(90), ViewGroup.LayoutParams.WRAP_CONTENT))
+                          }
+                      }
+                      root.addView(line)
+                      rows.add(Row(item, check, input, input2, sw, spinner))
+                  }
+
+                  root.addView(Button(this).apply {
+                      text = "Сохранить"
+                      setOnClickListener {
+                          save()
+                          Toast.makeText(this@SettingsActivity, "Сохранено. Пересоздай копию, чтобы применить.", Toast.LENGTH_LONG).show()
+                      }
+                  })
+                  root.addView(Button(this).apply {
+                      text = "Сбросить всё"
+                      setOnClickListener {
+                          HostSettings.resetAll(this@SettingsActivity)
+                          recreate()
+                      }
+                  })
+
+                  setContentView(ScrollView(this).apply {
+                      setBackgroundColor(Color.parseColor("#121212"))
+                      addView(root, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                  })
+              }
+
+              private fun save() {
+                  for (r in rows) {
+                      val value: String = when (r.item.type) {
+                          'B' -> if (r.sw?.isChecked == true) "1" else "0"
+                          'R' -> (r.input?.text?.toString() ?: "") + "," + (r.input2?.text?.toString() ?: "")
+                          'S' -> {
+                              val idx = r.spinner?.selectedItemPosition ?: 0
+                              r.item.options?.getOrNull(idx)?.first ?: ""
+                          }
+                          else -> r.input?.text?.toString() ?: ""
+                      }
+                      HostSettings.save(this, r.item.key, r.check.isChecked, value)
+                  }
+                  Logger.log("Настройки хоста сохранены")
+              }
+
+              override fun onPause() {
+                  save()
+                  super.onPause()
+              }
+          }
+          EOF_17
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/Signer.kt)
-          cat > app/src/main/java/dev/mylauncher/Signer.kt <<'EOF_16'
+          cat > app/src/main/java/dev/mylauncher/Signer.kt <<'EOF_18'
           package dev.mylauncher
 
           import android.util.Base64
@@ -1321,9 +1616,9 @@ jobs:
                       .sign()
               }
           }
-          EOF_16
+          EOF_18
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/hook/GameHook.java)
-          cat > app/src/main/java/dev/mylauncher/hook/GameHook.java <<'EOF_17'
+          cat > app/src/main/java/dev/mylauncher/hook/GameHook.java <<'EOF_19'
           package dev.mylauncher.hook;
 
           import android.app.Activity;
@@ -1448,32 +1743,43 @@ jobs:
                   }
               }
           }
-          EOF_17
+          EOF_19
           mkdir -p $(dirname build.gradle.kts)
-          cat > build.gradle.kts <<'EOF_18'
+          cat > build.gradle.kts <<'EOF_20'
           plugins {
               id("com.android.application") version "8.5.2" apply false
               id("org.jetbrains.kotlin.android") version "1.9.24" apply false
           }
-          EOF_18
+          EOF_20
           mkdir -p $(dirname gradle.properties)
-          cat > gradle.properties <<'EOF_19'
+          cat > gradle.properties <<'EOF_21'
           org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
           android.useAndroidX=true
           kotlin.code.style=official
-          EOF_19
-          mkdir -p $(dirname native/demo_mod.c)
-          cat > native/demo_mod.c <<'EOF_20'
+          EOF_21
+          mkdir -p $(dirname native/host_mod.c)
+          cat > native/host_mod.c <<'EOF_22'
           /*
-           * Пробный мод v1. Показывает, как устроен интерфейс между нашим загрузчиком и модом.
-           * Любой мод v1 — это .so-библиотека с одной обязательной функцией mylauncher_mod_init.
+           * Мод «host settings»: применяет настройки комнаты и ролей из файла host_settings.cfg
+           * (его создаёт лаунчер), просит игру разослать их всем и умеет назначить роль хосту.
+           * Всё работает, только если ты хост.
            */
           #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
 
           typedef void (*mlapi_log_fn)(const char *msg);
           typedef const void *(*mlapi_find_class_fn)(const char *ns, const char *name);
           typedef const void *(*mlapi_find_field_fn)(const void *klass, const char *name);
           typedef int (*mlapi_field_offset_fn)(const void *field);
+          typedef void *(*mlapi_get_static_object_fn)(const void *klass, const char *fieldName);
+          typedef const void *(*mlapi_get_object_class_fn)(void *obj);
+          typedef const char *(*mlapi_class_name_fn)(const void *klass);
+          typedef const void *(*mlapi_find_method_fn)(const void *klass, const char *name, int argc);
+          typedef void *(*mlapi_invoke_fn)(const void *method, void *obj, void **args);
+          typedef void (*mlapi_dump_class_fn)(const void *klass);
+          typedef const char *(*mlapi_get_config_fn)(const char *key);
+          typedef int (*mlapi_get_static_int_fn)(const void *klass, const char *fieldName, int *out);
 
           typedef struct {
               int version;
@@ -1481,53 +1787,470 @@ jobs:
               mlapi_find_class_fn find_class;
               mlapi_find_field_fn find_field;
               mlapi_field_offset_fn field_offset;
+              mlapi_get_static_object_fn get_static_object;
+              mlapi_get_object_class_fn get_object_class;
+              mlapi_class_name_fn class_name;
+              mlapi_find_method_fn find_method;
+              mlapi_invoke_fn invoke;
+              mlapi_dump_class_fn dump_class;
+              mlapi_get_config_fn get_config;
+              mlapi_get_static_int_fn get_static_int;
           } MlApi;
 
-          /* Пробует найти поле по одному из нескольких возможных имён и сообщает, что нашлось. */
-          static void try_field(const MlApi *api, const char *className, const void *klass, const char *fieldName) {
-              if (klass == 0) return;
-              const void *field = api->find_field(klass, fieldName);
-              char buf[200];
-              if (field != 0) {
-                  int off = api->field_offset(field);
-                  sprintf(buf, "  [ЕСТЬ] %s.%s, смещение = %d", className, fieldName, off);
-              } else {
-                  sprintf(buf, "  [нет]  %s.%s", className, fieldName);
+          /* Тип: F = float, I = int (4 байта), B = bool (1 байт). */
+          typedef struct { const char *key; char type; } Setting;
+          static const Setting SETTINGS[] = {
+              { "PlayerSpeedMod", 'F' }, { "CrewLightMod", 'F' }, { "ImpostorLightMod", 'F' }, { "KillCooldown", 'F' },
+              { "KillDistance", 'I' }, { "NumCommonTasks", 'I' }, { "NumLongTasks", 'I' }, { "NumShortTasks", 'I' },
+              { "NumEmergencyMeetings", 'I' }, { "EmergencyCooldown", 'I' }, { "DiscussionTime", 'I' },
+              { "VotingTime", 'I' }, { "NumImpostors", 'I' },
+              { "GhostsDoTasks", 'B' }, { "ConfirmImpostor", 'B' }, { "VisualTasks", 'B' }, { "AnonymousVotes", 'B' },
+          };
+          #define SETTINGS_COUNT ((int) (sizeof(SETTINGS) / sizeof(SETTINGS[0])))
+
+          static const char *ROLE_NAMES[] = {
+              "Scientist", "Engineer", "GuardianAngel", "Shapeshifter", "Noisemaker", "Tracker", "Phantom", "Detective", "Viper"
+          };
+          #define ROLE_COUNT ((int) (sizeof(ROLE_NAMES) / sizeof(ROLE_NAMES[0])))
+
+          static const void *g_cGameOptionsManager, *g_cGameManager, *g_cAmongUsClient;
+          static const void *g_cPlayerControl, *g_cShipStatus, *g_cRoleTypes, *g_cGameStartManager;
+          static int g_ready = 0;
+          static int g_notHostLogged = 0;
+          static int g_foundLogged = 0;
+          static int g_waitTicks = 0;
+          static void *g_lastOptions = 0;
+          static void *g_lastGsm = 0;
+          static void *g_lastShip = 0;
+          static int g_shipTicks = 0;
+          static int g_roleDone = 0;
+          static int g_sinceRole = -1;
+          static int g_endResets = 0;
+          static int g_endLogged = 0;
+
+          static void *get_instance(const MlApi *api, const void *klass, const char **usedName) {
+              if (klass == 0) return 0;
+              const char *names[] = { "<Instance>k__BackingField", "Instance", "instance", "<instance>k__BackingField", "_instance" };
+              for (int i = 0; i < 5; i++) {
+                  void *o = api->get_static_object(klass, names[i]);
+                  if (o != 0) {
+                      if (usedName) *usedName = names[i];
+                      return o;
+                  }
               }
-              api->log(buf);
+              return 0;
+          }
+
+          static void *read_ptr(void *obj, int offset) {
+              return *(void **) ((char *) obj + offset);
+          }
+
+          static const char *cfg(const MlApi *api, const char *key) {
+              const char *v = api->get_config(key);
+              return (v != 0 && v[0] != 0) ? v : 0;
+          }
+
+          /* Числовое значение роли (RoleTypes.X). Сначала читаем из игры, при неудаче берём известные. */
+          static int role_value(const MlApi *api, const char *name, int *out) {
+              if (g_cRoleTypes != 0 && api->get_static_int(g_cRoleTypes, name, out)) return 1;
+              static const struct { const char *n; int v; } fb[] = {
+                  { "Crewmate", 0 }, { "Impostor", 1 }, { "Scientist", 2 }, { "Engineer", 3 },
+                  { "GuardianAngel", 4 }, { "Shapeshifter", 5 }
+              };
+              for (int i = 0; i < 6; i++) {
+                  if (strcmp(fb[i].n, name) == 0) {
+                      *out = fb[i].v;
+                      return 1;
+                  }
+              }
+              return 0;
           }
 
           __attribute__((visibility("default")))
           void mylauncher_mod_init(const MlApi *api) {
-              api->log("demo mod: привет из первого тестового мода!");
-
-              const void *playerControl = api->find_class("", "PlayerControl");
-              if (playerControl == 0) {
-                  api->log("demo mod: класс PlayerControl не найден");
+              api->log("host mod: старт");
+              if (api->version < 5 || api->get_config == 0) {
+                  api->log("host mod: нужен API версии 5, мод отключён");
                   return;
               }
-              api->log("demo mod: класс PlayerControl найден");
+              g_cGameOptionsManager = api->find_class("", "GameOptionsManager");
+              g_cGameManager = api->find_class("", "GameManager");
+              g_cAmongUsClient = api->find_class("", "AmongUsClient");
+              g_cPlayerControl = api->find_class("", "PlayerControl");
+              g_cShipStatus = api->find_class("", "ShipStatus");
+              g_cGameStartManager = api->find_class("", "GameStartManager");
+              g_cRoleTypes = api->find_class(0, "RoleTypes");
+              g_ready = (g_cGameOptionsManager && g_cGameManager && g_cAmongUsClient && g_cPlayerControl);
 
-              const void *playerPhysics = api->find_class("", "PlayerPhysics");
-              if (playerPhysics != 0) {
-                  api->log("demo mod: класс PlayerPhysics найден");
-              } else {
-                  api->log("demo mod: класс PlayerPhysics НЕ найден");
-              }
-
-              api->log("demo mod: ищу поле скорости среди кандидатов...");
-              const char *candidates[] = { "Speed", "MoveSpeed", "moveSpeed", "PlayerSpeed", "PlayerSpeedMod", "SpeedMod" };
-              int n = (int) (sizeof(candidates) / sizeof(candidates[0]));
-              for (int i = 0; i < n; i++) {
-                  try_field(api, "PlayerControl", playerControl, candidates[i]);
-                  try_field(api, "PlayerPhysics", playerPhysics, candidates[i]);
-              }
-
-              api->log("demo mod: ВСЁ ГОТОВО, цепочка загрузчик -> мод -> движок работает");
+              char buf[240];
+              sprintf(buf, "host mod: классы: основные=%s, ShipStatus=%s, GameStartManager=%s, RoleTypes=%s",
+                      g_ready ? "да" : "НЕТ", g_cShipStatus ? "да" : "НЕТ",
+                      g_cGameStartManager ? "да" : "НЕТ", g_cRoleTypes ? "да" : "НЕТ");
+              api->log(buf);
+              if (g_ready) api->log("host mod: готов. Создай комнату (стань хостом) и зайди в лобби.");
           }
-          EOF_20
+
+          static int am_host(const MlApi *api, void *client) {
+              const void *m = api->find_method(g_cAmongUsClient, "get_AmHost", 0);
+              if (m == 0) return -1;
+              void *boxed = api->invoke(m, client, 0);
+              if (boxed == 0) return -1;
+              return *(unsigned char *) ((char *) boxed + 16) ? 1 : 0;
+          }
+
+          /* Применяет одну настройку комнаты. Возвращает 1, если значение записано. */
+          static int apply_setting(const MlApi *api, const void *optsClass, void *opts, const Setting *st, const char *value) {
+              const void *f = api->find_field(optsClass, st->key);
+              if (f == 0) {
+                  char alt[96];
+                  sprintf(alt, "<%s>k__BackingField", st->key);
+                  f = api->find_field(optsClass, alt);
+              }
+              char buf[200];
+              if (f == 0) {
+                  sprintf(buf, "host mod: поле %s не найдено в классе, пропускаю", st->key);
+                  api->log(buf);
+                  return 0;
+              }
+              char *p = (char *) opts + api->field_offset(f);
+
+              if (st->type == 'F') {
+                  float v = (float) atof(value);
+                  sprintf(buf, "host mod: %s: было %.2f, стало %.2f", st->key, *(float *) p, v);
+                  *(float *) p = v;
+              } else if (st->type == 'I') {
+                  int v = atoi(value);
+                  sprintf(buf, "host mod: %s: было %d, стало %d", st->key, *(int *) p, v);
+                  *(int *) p = v;
+              } else {
+                  int v = atoi(value) != 0 ? 1 : 0;
+                  sprintf(buf, "host mod: %s: было %d, стало %d", st->key, *(unsigned char *) p, v);
+                  *(unsigned char *) p = (unsigned char) v;
+              }
+              api->log(buf);
+              return 1;
+          }
+
+          /* Шанс и количество ролей: SetRoleRate(роль, макс. количество, шанс %) у объекта roleOptions. */
+          static int apply_roles(const MlApi *api, const void *optsClass, void *opts) {
+              int wanted = 0;
+              char key[64];
+              for (int i = 0; i < ROLE_COUNT; i++) {
+                  sprintf(key, "Role_%s", ROLE_NAMES[i]);
+                  if (cfg(api, key)) wanted++;
+              }
+              if (wanted == 0) return 0;
+
+              char buf[240];
+              const void *fRole = api->find_field(optsClass, "roleOptions");
+              if (fRole == 0) { api->log("host mod: поле roleOptions не найдено"); return 0; }
+              void *ro = read_ptr(opts, api->field_offset(fRole));
+              if (ro == 0) { api->log("host mod: roleOptions пуст"); return 0; }
+              const void *roClass = api->get_object_class(ro);
+              const void *setRate = api->find_method(roClass, "SetRoleRate", 3);
+              if (setRate == 0) {
+                  sprintf(buf, "host mod: метод SetRoleRate не найден в классе %s", api->class_name(roClass));
+                  api->log(buf);
+                  api->dump_class(roClass);
+                  return 0;
+              }
+
+              int applied = 0;
+              for (int i = 0; i < ROLE_COUNT; i++) {
+                  sprintf(key, "Role_%s", ROLE_NAMES[i]);
+                  const char *v = cfg(api, key);
+                  if (v == 0) continue;
+                  int count = 0, chance = 0;
+                  if (sscanf(v, "%d,%d", &count, &chance) != 2) {
+                      sprintf(buf, "host mod: роль %s: не понял значение '%s'", ROLE_NAMES[i], v);
+                      api->log(buf);
+                      continue;
+                  }
+                  int rv = 0;
+                  if (!role_value(api, ROLE_NAMES[i], &rv)) {
+                      sprintf(buf, "host mod: роль %s: нет числового значения в игре", ROLE_NAMES[i]);
+                      api->log(buf);
+                      continue;
+                  }
+                  void *args[3] = { &rv, &count, &chance };
+                  api->invoke(setRate, ro, args);
+                  sprintf(buf, "host mod: роль %s (значение %d): количество %d, шанс %d%%", ROLE_NAMES[i], rv, count, chance);
+                  api->log(buf);
+                  applied++;
+              }
+              return applied;
+          }
+
+          /* Занижает минимальное число игроков, чтобы партию можно было запустить в одиночку. */
+          static void apply_solo_start(const MlApi *api, const void *optsClass) {
+              const char *v = cfg(api, "SoloStart");
+              if (v == 0 || atoi(v) == 0) return;
+
+              char buf[240];
+              void *arr = api->get_static_object(optsClass, "MinPlayers");
+              if (arr == 0) {
+                  api->log("host mod: статический массив MinPlayers не найден");
+              } else {
+                  unsigned long long len = *(unsigned long long *) ((char *) arr + 24);
+                  int *data = (int *) ((char *) arr + 32);
+                  if (len == 0 || len > 32) {
+                      sprintf(buf, "host mod: MinPlayers: странная длина %llu, не трогаю", len);
+                      api->log(buf);
+                  } else {
+                      int sane = 1;
+                      for (unsigned long long i = 0; i < len; i++) if (data[i] < 0 || data[i] > 30) sane = 0;
+                      if (!sane) {
+                          api->log("host mod: значения MinPlayers выглядят не как числа игроков, не трогаю");
+                      } else {
+                          sprintf(buf, "host mod: MinPlayers (%llu шт.), первые значения: %d %d %d", len,
+                                  data[0], len > 1 ? data[1] : -1, len > 2 ? data[2] : -1);
+                          api->log(buf);
+                          for (unsigned long long i = 0; i < len; i++) data[i] = 1;
+                          api->log("host mod: MinPlayers снижен до 1");
+                      }
+                  }
+              }
+          }
+
+          /* То же для самого экрана лобби: у GameStartManager может быть своё поле MinPlayers. */
+          static void apply_solo_lobby(const MlApi *api) {
+              const char *v = cfg(api, "SoloStart");
+              if (v == 0 || atoi(v) == 0 || g_cGameStartManager == 0) return;
+              void *gsm = get_instance(api, g_cGameStartManager, 0);
+              if (gsm == 0 || gsm == g_lastGsm) return;
+              g_lastGsm = gsm;
+              const void *f = api->find_field(g_cGameStartManager, "MinPlayers");
+              char buf[200];
+              if (f == 0) {
+                  api->log("host mod: у GameStartManager нет поля MinPlayers");
+                  return;
+              }
+              int *p = (int *) ((char *) gsm + api->field_offset(f));
+              if (*p < 0 || *p > 30) {
+                  api->log("host mod: GameStartManager.MinPlayers выглядит странно, не трогаю");
+                  return;
+              }
+              sprintf(buf, "host mod: GameStartManager.MinPlayers было %d, ставлю 1", *p);
+              api->log(buf);
+              *p = 1;
+          }
+
+          /* По объекту данных игрока (NetworkedPlayerInfo) читает роль: data.Role.Role */
+          static void log_role_from_data(const MlApi *api, void *data, const char *tag) {
+              char buf[240];
+              if (data == 0) {
+                  sprintf(buf, "host mod: роль [%s]: объект данных игрока пуст", tag);
+                  api->log(buf);
+                  return;
+              }
+              const void *dataClass = api->get_object_class(data);
+              const void *fRole = api->find_field(dataClass, "Role");
+              if (fRole == 0) {
+                  sprintf(buf, "host mod: роль [%s]: в классе %s нет поля Role", tag, api->class_name(dataClass));
+                  api->log(buf);
+                  return;
+              }
+              void *roleObj = read_ptr(data, api->field_offset(fRole));
+              if (roleObj == 0) {
+                  sprintf(buf, "host mod: роль [%s]: объект роли пуст", tag);
+                  api->log(buf);
+                  return;
+              }
+              const void *roleClass = api->get_object_class(roleObj);
+              const void *fType = api->find_field(roleClass, "Role");
+              if (fType == 0) {
+                  sprintf(buf, "host mod: роль [%s]: класс роли %s, поля Role нет", tag, api->class_name(roleClass));
+                  api->log(buf);
+                  return;
+              }
+              int value = *(int *) ((char *) roleObj + api->field_offset(fType));
+              sprintf(buf, "host mod: роль [%s]: класс %s, RoleTypes = %d", tag, api->class_name(roleClass), value);
+              api->log(buf);
+          }
+
+          /* Читает роль двумя путями: через свойство Data (основной) и через поле CachedPlayerData (для сравнения). */
+          static void log_current_role(const MlApi *api, void *local, int secondsHint) {
+              char tag[64];
+              const void *getData = api->find_method(g_cPlayerControl, "get_Data", 0);
+              sprintf(tag, "Data, +%d с", secondsHint);
+              if (getData == 0) {
+                  api->log("host mod: роль: метод get_Data не найден");
+              } else {
+                  log_role_from_data(api, api->invoke(getData, local, 0), tag);
+              }
+              const void *fCached = api->find_field(g_cPlayerControl, "CachedPlayerData");
+              if (fCached != 0) {
+                  sprintf(tag, "CachedPlayerData, +%d с", secondsHint);
+                  log_role_from_data(api, read_ptr(local, api->field_offset(fCached)), tag);
+              }
+          }
+
+          /* Выключает автоматическое завершение партии (нужно для проверок в одиночку). */
+          static void handle_no_game_end(const MlApi *api, void *gm) {
+              const char *v = cfg(api, "NoGameEnd");
+              if (v == 0 || atoi(v) == 0) return;
+              const void *f = api->find_field(g_cGameManager, "<ShouldCheckForGameEnd>k__BackingField");
+              if (f == 0) f = api->find_field(g_cGameManager, "ShouldCheckForGameEnd");
+              if (f == 0) {
+                  if (!g_endLogged) { g_endLogged = 1; api->log("host mod: поле ShouldCheckForGameEnd не найдено"); }
+                  return;
+              }
+              unsigned char *p = (unsigned char *) gm + api->field_offset(f);
+              char buf[160];
+              if (!g_endLogged) {
+                  g_endLogged = 1;
+                  sprintf(buf, "host mod: ShouldCheckForGameEnd сейчас %d, выключаю проверку конца партии", *p);
+                  api->log(buf);
+              }
+              if (*p != 0) {
+                  *p = 0;
+                  g_endResets++;
+                  if (g_endResets <= 5 || g_endResets % 50 == 0) {
+                      sprintf(buf, "host mod: игра включила проверку конца партии, выключаю снова (раз: %d)", g_endResets);
+                      api->log(buf);
+                  }
+              }
+          }
+
+          /* Назначает хосту выбранную роль, когда партия началась и роли уже раздали. */
+          static void handle_force_role(const MlApi *api) {
+              const char *roleName = cfg(api, "ForceRoleSelf");
+              if (roleName == 0 || g_cShipStatus == 0) return;
+
+              void *ship = get_instance(api, g_cShipStatus, 0);
+              void *local = api->get_static_object(g_cPlayerControl, "LocalPlayer");
+              if (ship == 0 || local == 0) {
+                  g_lastShip = 0;
+                  return;
+              }
+              char buf[240];
+              if (ship != g_lastShip) {
+                  g_lastShip = ship;
+                  g_shipTicks = 0;
+                  g_roleDone = 0;
+                  g_sinceRole = -1;
+                  api->log("host mod: партия началась (карта загружена)");
+              }
+              g_shipTicks++;
+              if (g_sinceRole >= 0) {
+                  g_sinceRole++;
+                  if (g_sinceRole == 15) log_current_role(api, local, 1);
+                  else if (g_sinceRole == 50) log_current_role(api, local, 5);
+                  else if (g_sinceRole == 120) log_current_role(api, local, 12);
+              }
+              if (g_roleDone || g_shipTicks < 40) return; /* ждём ~4 секунды: пусть игра сама раздаст роли */
+
+              const void *fAssigned = api->find_field(g_cPlayerControl, "roleAssigned");
+              if (fAssigned != 0 && *((unsigned char *) local + api->field_offset(fAssigned)) == 0) return;
+
+              int rv = 0;
+              if (!role_value(api, roleName, &rv)) {
+                  sprintf(buf, "host mod: роль %s не найдена в игре", roleName);
+                  api->log(buf);
+                  g_roleDone = 1;
+                  return;
+              }
+              const void *rpc = api->find_method(g_cPlayerControl, "RpcSetRole", 2);
+              if (rpc == 0) {
+                  api->log("host mod: метод RpcSetRole не найден");
+                  g_roleDone = 1;
+                  return;
+              }
+              unsigned char canOverride = 1;
+              void *args[2] = { &rv, &canOverride };
+              api->invoke(rpc, local, args);
+              sprintf(buf, "host mod: вызван RpcSetRole на %s (значение %d), проверю результат", roleName, rv);
+              api->log(buf);
+              g_roleDone = 1;
+              g_sinceRole = 0; /* дальше читаем роль обратно через 1,5 / 5 / 12 секунд */
+          }
+
+          __attribute__((visibility("default")))
+          void mylauncher_mod_tick(const MlApi *api) {
+              if (!g_ready) return;
+
+              apply_solo_lobby(api); /* экран лобби отдельный и живёт недолго: проверяем каждый тик */
+
+              const char *nameM = 0, *nameC = 0, *nameG = 0;
+              void *manager = get_instance(api, g_cGameOptionsManager, &nameM);
+              void *client = get_instance(api, g_cAmongUsClient, &nameC);
+              void *gm = get_instance(api, g_cGameManager, &nameG);
+              if (manager == 0 || client == 0 || gm == 0) {
+                  g_waitTicks++;
+                  if (g_waitTicks == 1 || g_waitTicks % 600 == 0) {
+                      api->log("host mod: комнаты ещё нет, жду (создай комнату и зайди в лобби)");
+                  }
+                  return;
+              }
+              if (!g_foundLogged) {
+                  g_foundLogged = 1;
+                  api->log("host mod: комната найдена");
+              }
+
+              int host = am_host(api, client);
+              if (host != 1) {
+                  if (!g_notHostLogged) {
+                      g_notHostLogged = 1;
+                      api->log(host == 0 ? "host mod: ты не хост, ничего не меняю"
+                                         : "host mod: не удалось определить, хост ли ты");
+                  }
+                  return;
+              }
+
+              handle_no_game_end(api, gm);
+              handle_force_role(api);
+
+              void *opts = 0;
+              const void *fOpts = api->find_field(g_cGameOptionsManager, "currentNormalGameOptions");
+              if (fOpts != 0) opts = read_ptr(manager, api->field_offset(fOpts));
+              if (opts == 0 || opts == g_lastOptions) return; /* нет настроек или уже применили для этой комнаты */
+
+              const void *optsClass = api->get_object_class(opts);
+              char buf[240];
+              sprintf(buf, "host mod: применяю настройки, класс %s", api->class_name(optsClass));
+              api->log(buf);
+              g_lastOptions = opts;
+
+              apply_solo_start(api, optsClass);
+
+              int applied = 0;
+              for (int i = 0; i < SETTINGS_COUNT; i++) {
+                  const char *value = cfg(api, SETTINGS[i].key);
+                  if (value == 0) continue;
+                  applied += apply_setting(api, optsClass, opts, &SETTINGS[i], value);
+              }
+              applied += apply_roles(api, optsClass, opts);
+
+              if (applied == 0) {
+                  api->log("host mod: ни одна настройка комнаты не включена, рассылку пропускаю");
+                  return;
+              }
+
+              /* Просим игру разослать настройки: GameManager.LogicOptions.SyncOptions() */
+              const void *fLogic = api->find_field(g_cGameManager, "<LogicOptions>k__BackingField");
+              if (fLogic == 0) fLogic = api->find_field(g_cGameManager, "LogicOptions");
+              if (fLogic == 0) {
+                  api->log("host mod: поле LogicOptions не найдено, рассылка не выполнена");
+                  return;
+              }
+              void *logic = read_ptr(gm, api->field_offset(fLogic));
+              if (logic == 0) {
+                  api->log("host mod: LogicOptions пока пуст, попробую позже");
+                  g_lastOptions = 0;
+                  return;
+              }
+              const void *sync = api->find_method(api->get_object_class(logic), "SyncOptions", 0);
+              if (sync == 0) {
+                  api->log("host mod: метод SyncOptions не найден, рассылка не выполнена");
+                  return;
+              }
+              api->invoke(sync, logic, 0);
+              sprintf(buf, "host mod: применено настроек: %d, SyncOptions вызван. Проверь настройки комнаты.", applied);
+              api->log(buf);
+          }
+          EOF_22
           mkdir -p $(dirname native/proxy.c)
-          cat > native/proxy.c <<'EOF_21'
+          cat > native/proxy.c <<'EOF_23'
           #include <jni.h>
           #include <dlfcn.h>
           #include <string.h>
@@ -1559,6 +2282,13 @@ jobs:
           typedef const void *(*il2cpp_class_from_name_t)(const void *image, const char *ns, const char *name);
           typedef const void *(*il2cpp_class_get_field_from_name_t)(const void *klass, const char *name);
           typedef int (*il2cpp_field_get_offset_t)(const void *field);
+          typedef void (*il2cpp_field_static_get_value_t)(void *field, void *value);
+          typedef const void *(*il2cpp_object_get_class_t)(void *obj);
+          typedef const void *(*il2cpp_class_get_method_from_name_t)(const void *klass, const char *name, int argc);
+          typedef void *(*il2cpp_runtime_invoke_t)(const void *method, void *obj, void **params, void **exc);
+          typedef const void *(*il2cpp_class_get_methods_t)(const void *klass, void **iter);
+          typedef const char *(*il2cpp_method_get_name_t)(const void *method);
+          typedef unsigned int (*il2cpp_method_get_param_count_t)(const void *method);
 
           static il2cpp_domain_get_t p_domain_get;
           static il2cpp_domain_get_assemblies_t p_domain_get_assemblies;
@@ -1573,6 +2303,13 @@ jobs:
           static il2cpp_class_from_name_t p_class_from_name;
           static il2cpp_class_get_field_from_name_t p_class_get_field_from_name;
           static il2cpp_field_get_offset_t p_field_get_offset;
+          static il2cpp_field_static_get_value_t p_field_static_get_value;
+          static il2cpp_object_get_class_t p_object_get_class;
+          static il2cpp_class_get_method_from_name_t p_class_get_method_from_name;
+          static il2cpp_runtime_invoke_t p_runtime_invoke;
+          static il2cpp_class_get_methods_t p_class_get_methods;
+          static il2cpp_method_get_name_t p_method_get_name;
+          static il2cpp_method_get_param_count_t p_method_get_param_count;
 
           /* Для модуля поиска классов по всем сборкам сразу (мод не обязан знать, в какой сборке что лежит). */
           static const void **g_images;
@@ -1663,6 +2400,13 @@ jobs:
               p_class_from_name = (il2cpp_class_from_name_t) dlsym(h, "il2cpp_class_from_name");
               p_class_get_field_from_name = (il2cpp_class_get_field_from_name_t) dlsym(h, "il2cpp_class_get_field_from_name");
               p_field_get_offset = (il2cpp_field_get_offset_t) dlsym(h, "il2cpp_field_get_offset");
+              p_field_static_get_value = (il2cpp_field_static_get_value_t) dlsym(h, "il2cpp_field_static_get_value");
+              p_object_get_class = (il2cpp_object_get_class_t) dlsym(h, "il2cpp_object_get_class");
+              p_class_get_method_from_name = (il2cpp_class_get_method_from_name_t) dlsym(h, "il2cpp_class_get_method_from_name");
+              p_runtime_invoke = (il2cpp_runtime_invoke_t) dlsym(h, "il2cpp_runtime_invoke");
+              p_class_get_methods = (il2cpp_class_get_methods_t) dlsym(h, "il2cpp_class_get_methods");
+              p_method_get_name = (il2cpp_method_get_name_t) dlsym(h, "il2cpp_method_get_name");
+              p_method_get_param_count = (il2cpp_method_get_param_count_t) dlsym(h, "il2cpp_method_get_param_count");
 
               return p_domain_get && p_domain_get_assemblies && p_assembly_get_image && p_image_get_class_count
                   && p_image_get_class && p_class_get_name && p_class_get_fields && p_field_get_name && p_thread_attach
@@ -1697,6 +2441,18 @@ jobs:
           }
 
           static const void *api_find_class(const char *ns, const char *name) {
+              if (ns == NULL) { /* любое пространство имён: ищем по одному имени класса */
+                  for (size_t i = 0; i < g_image_count; i++) {
+                      size_t cc = p_image_get_class_count(g_images[i]);
+                      for (size_t j = 0; j < cc; j++) {
+                          const void *k = p_image_get_class(g_images[i], j);
+                          if (k == NULL) continue;
+                          const char *n = p_class_get_name(k);
+                          if (n != NULL && strcmp(n, name) == 0) return k;
+                      }
+                  }
+                  return NULL;
+              }
               for (size_t i = 0; i < g_image_count; i++) {
                   const void *klass = p_class_from_name(g_images[i], ns, name);
                   if (klass != NULL) return klass;
@@ -1714,10 +2470,106 @@ jobs:
               return p_field_get_offset(field);
           }
 
+          /* Читает значение статического поля-ссылки (например PlayerControl.LocalPlayer). */
+          static void *api_get_static_object(const void *klass, const char *fieldName) {
+              if (klass == NULL || p_field_static_get_value == NULL) return NULL;
+              const void *field = p_class_get_field_from_name(klass, fieldName);
+              if (field == NULL) return NULL;
+              void *value = NULL;
+              p_field_static_get_value((void *) field, &value);
+              return value;
+          }
+
           typedef void (*mlapi_log_fn)(const char *msg);
           typedef const void *(*mlapi_find_class_fn)(const char *ns, const char *name);
           typedef const void *(*mlapi_find_field_fn)(const void *klass, const char *name);
           typedef int (*mlapi_field_offset_fn)(const void *field);
+
+          /* Читает числовое статическое поле (в том числе константу перечисления). Возвращает 1, если поле найдено. */
+          static int api_get_static_int(const void *klass, const char *fieldName, int *out) {
+              if (klass == NULL || p_field_static_get_value == NULL) return 0;
+              const void *field = p_class_get_field_from_name(klass, fieldName);
+              if (field == NULL) return 0;
+              long long value = 0;
+              p_field_static_get_value((void *) field, &value);
+              if (out != NULL) *out = (int) value;
+              return 1;
+          }
+
+          static const void *api_get_object_class(void *obj) {
+              if (obj == NULL || p_object_get_class == NULL) return NULL;
+              return p_object_get_class(obj);
+          }
+
+          static const char *api_class_name(const void *klass) {
+              if (klass == NULL) return "(null)";
+              const char *n = p_class_get_name(klass);
+              return n != NULL ? n : "(?)";
+          }
+
+          static const void *api_find_method(const void *klass, const char *name, int argc) {
+              if (klass == NULL || p_class_get_method_from_name == NULL) return NULL;
+              return p_class_get_method_from_name(klass, name, argc);
+          }
+
+          /* Вызывает managed-метод. Возвращает результат (boxed) или NULL; исключение игры не роняет процесс. */
+          static void *api_invoke(const void *method, void *obj, void **args) {
+              if (method == NULL || p_runtime_invoke == NULL) return NULL;
+              void *exc = NULL;
+              void *res = p_runtime_invoke(method, obj, args, &exc);
+              if (exc != NULL) {
+                  api_log("invoke: игровой метод бросил исключение");
+                  return NULL;
+              }
+              return res;
+          }
+
+          /* Пишет в лог поля (с положением в объекте) и методы класса: чтобы знать, что есть у нас под рукой. */
+          static void api_dump_class(const void *klass) {
+              if (klass == NULL) return;
+              char head[200];
+              snprintf(head, sizeof(head), "== DUMP %s ==", api_class_name(klass));
+              api_log(head);
+
+              char line[620];
+              char item[160];
+              line[0] = 0;
+              void *iter = NULL;
+              const void *f;
+              api_log("поля:");
+              while ((f = p_class_get_fields(klass, &iter)) != NULL) {
+                  const char *fname = p_field_get_name(f);
+                  snprintf(item, sizeof(item), "%s@%d, ", fname != NULL ? fname : "?", p_field_get_offset(f));
+                  if (strlen(line) + strlen(item) >= sizeof(line)) { api_log(line); line[0] = 0; }
+                  strcat(line, item);
+              }
+              if (line[0]) api_log(line);
+
+              if (p_class_get_methods != NULL && p_method_get_name != NULL) {
+                  api_log("методы:");
+                  line[0] = 0;
+                  iter = NULL;
+                  const void *m;
+                  while ((m = p_class_get_methods(klass, &iter)) != NULL) {
+                      const char *mname = p_method_get_name(m);
+                      int pc = p_method_get_param_count != NULL ? (int) p_method_get_param_count(m) : -1;
+                      snprintf(item, sizeof(item), "%s(%d), ", mname != NULL ? mname : "?", pc);
+                      if (strlen(line) + strlen(item) >= sizeof(line)) { api_log(line); line[0] = 0; }
+                      strcat(line, item);
+                  }
+                  if (line[0]) api_log(line);
+              }
+              api_log("== DUMP END ==");
+          }
+
+          typedef void *(*mlapi_get_static_object_fn)(const void *klass, const char *fieldName);
+          typedef const void *(*mlapi_get_object_class_fn)(void *obj);
+          typedef const char *(*mlapi_class_name_fn)(const void *klass);
+          typedef const void *(*mlapi_find_method_fn)(const void *klass, const char *name, int argc);
+          typedef void *(*mlapi_invoke_fn)(const void *method, void *obj, void **args);
+          typedef void (*mlapi_dump_class_fn)(const void *klass);
+          typedef const char *(*mlapi_get_config_fn)(const char *key);
+          typedef int (*mlapi_get_static_int_fn)(const void *klass, const char *fieldName, int *out);
 
           typedef struct {
               int version;
@@ -1725,11 +2577,64 @@ jobs:
               mlapi_find_class_fn find_class;
               mlapi_find_field_fn find_field;
               mlapi_field_offset_fn field_offset;
+              mlapi_get_static_object_fn get_static_object; /* v2 */
+              mlapi_get_object_class_fn get_object_class;   /* v3 и далее: новые поля только в конец */
+              mlapi_class_name_fn class_name;
+              mlapi_find_method_fn find_method;
+              mlapi_invoke_fn invoke;
+              mlapi_dump_class_fn dump_class;
+              mlapi_get_config_fn get_config;               /* v4: значения из файлов *.cfg рядом с модами */
+              mlapi_get_static_int_fn get_static_int;       /* v5: числовые статические поля и константы перечислений */
           } MlApi;
 
           typedef void (*mod_init_fn)(const MlApi *api);
+          typedef void (*mod_tick_fn)(const MlApi *api);
 
-          /* Достаёт .so-моды из assets/mods/ внутри APK и запускает каждый. */
+          static MlApi g_api;
+          static mod_tick_fn g_ticks[16];
+          static int g_tick_count = 0;
+
+          /* --- Настройки из файлов *.cfg (строки вида ключ=значение) --- */
+          static char g_cfg_keys[64][48];
+          static char g_cfg_vals[64][48];
+          static int g_cfg_count = 0;
+
+          static int ends_with(const char *str, const char *suffix) {
+              size_t a = strlen(str), b = strlen(suffix);
+              return a >= b && strcmp(str + a - b, suffix) == 0;
+          }
+
+          static void parse_cfg(const char *buf, size_t len) {
+              size_t i = 0;
+              while (i < len && g_cfg_count < 64) {
+                  size_t ls = i;
+                  while (i < len && buf[i] != '\n') i++;
+                  size_t le = i;
+                  if (i < len) i++;
+                  while (le > ls && (buf[le - 1] == '\r' || buf[le - 1] == ' ')) le--;
+                  if (le <= ls || buf[ls] == '#') continue;
+                  size_t eq = ls;
+                  while (eq < le && buf[eq] != '=') eq++;
+                  if (eq >= le) continue;
+                  size_t kl = eq - ls;
+                  size_t vl = le - eq - 1;
+                  if (kl == 0 || kl >= 47 || vl >= 47) continue;
+                  memcpy(g_cfg_keys[g_cfg_count], buf + ls, kl);
+                  g_cfg_keys[g_cfg_count][kl] = 0;
+                  memcpy(g_cfg_vals[g_cfg_count], buf + eq + 1, vl);
+                  g_cfg_vals[g_cfg_count][vl] = 0;
+                  g_cfg_count++;
+              }
+          }
+
+          static const char *api_get_config(const char *key) {
+              for (int i = 0; i < g_cfg_count; i++) {
+                  if (strcmp(g_cfg_keys[i], key) == 0) return g_cfg_vals[i];
+              }
+              return NULL;
+          }
+
+          /* Достаёт файлы из assets/mods/ внутри APK: настройки (.cfg) читает, моды (.so) запускает. */
           static void load_mods(JNIEnv *env, jobject app) {
               jclass ctxCls = (*env)->GetObjectClass(env, app);
               jmethodID getAssets = (*env)->GetMethodID(env, ctxCls, "getAssets", "()Landroid/content/res/AssetManager;");
@@ -1756,48 +2661,84 @@ jobs:
               AAssetDir *dir = AAssetManager_openDir(mgr, "mods");
               if (dir == NULL) { api_log("папка assets/mods отсутствует в APK"); return; }
 
+              /* Проход 1: достаём все файлы, читаем настройки, запоминаем имена модов. */
+              char soNames[32][128];
+              int soCount = 0;
               const char *fname;
-              int modCount = 0;
               while ((fname = AAssetDir_getNextFileName(dir)) != NULL) {
                   char assetPath[300];
                   snprintf(assetPath, sizeof(assetPath), "mods/%s", fname);
                   AAsset *asset = AAssetManager_open(mgr, assetPath, AASSET_MODE_BUFFER);
                   if (asset == NULL) continue;
 
+                  const void *buf = AAsset_getBuffer(asset);
+                  off_t len = AAsset_getLength(asset);
                   char outPath[700];
                   snprintf(outPath, sizeof(outPath), "%s/%s", modsDir, fname);
                   FILE *out = fopen(outPath, "wb");
                   if (out != NULL) {
-                      off_t len = AAsset_getLength(asset);
-                      const void *buf = AAsset_getBuffer(asset);
                       if (buf != NULL) fwrite(buf, 1, (size_t) len, out);
                       fclose(out);
                   }
+                  if (buf != NULL && ends_with(fname, ".cfg")) {
+                      parse_cfg((const char *) buf, (size_t) len);
+                      char m[200];
+                      snprintf(m, sizeof(m), "настройки из %s прочитаны, значений всего: %d", fname, g_cfg_count);
+                      api_log(m);
+                  }
                   AAsset_close(asset);
 
+                  if (ends_with(fname, ".so") && soCount < 32) {
+                      snprintf(soNames[soCount++], sizeof(soNames[0]), "%s", fname);
+                  }
+              }
+              AAssetDir_close(dir);
+
+              g_api.version = 5;
+              g_api.log = api_log;
+              g_api.find_class = api_find_class;
+              g_api.find_field = api_find_field;
+              g_api.field_offset = api_field_offset;
+              g_api.get_static_object = api_get_static_object;
+              g_api.get_object_class = api_get_object_class;
+              g_api.class_name = api_class_name;
+              g_api.find_method = api_find_method;
+              g_api.invoke = api_invoke;
+              g_api.dump_class = api_dump_class;
+              g_api.get_config = api_get_config;
+              g_api.get_static_int = api_get_static_int;
+
+              /* Проход 2: запускаем моды. */
+              int modCount = 0;
+              for (int i = 0; i < soCount; i++) {
+                  char outPath[700];
+                  snprintf(outPath, sizeof(outPath), "%s/%s", modsDir, soNames[i]);
                   void *h = dlopen(outPath, RTLD_NOW);
                   if (h == NULL) {
                       char msg[400];
-                      snprintf(msg, sizeof(msg), "мод %s не загрузился: %s", fname, dlerror());
+                      snprintf(msg, sizeof(msg), "мод %s не загрузился: %s", soNames[i], dlerror());
                       api_log(msg);
                       continue;
                   }
                   mod_init_fn init = (mod_init_fn) dlsym(h, "mylauncher_mod_init");
                   if (init == NULL) {
                       char msg[300];
-                      snprintf(msg, sizeof(msg), "мод %s: нет функции mylauncher_mod_init", fname);
+                      snprintf(msg, sizeof(msg), "мод %s: нет функции mylauncher_mod_init", soNames[i]);
                       api_log(msg);
                       continue;
                   }
                   char msg[300];
-                  snprintf(msg, sizeof(msg), "запускаю мод: %s", fname);
+                  snprintf(msg, sizeof(msg), "запускаю мод: %s", soNames[i]);
                   api_log(msg);
+                  init(&g_api);
 
-                  MlApi api = { 1, api_log, api_find_class, api_find_field, api_field_offset };
-                  init(&api);
+                  mod_tick_fn tick = (mod_tick_fn) dlsym(h, "mylauncher_mod_tick");
+                  if (tick != NULL && g_tick_count < 16) {
+                      g_ticks[g_tick_count++] = tick;
+                      api_log("у мода есть mylauncher_mod_tick, будет вызываться регулярно");
+                  }
                   modCount++;
               }
-              AAssetDir_close(dir);
 
               char summary[100];
               snprintf(summary, sizeof(summary), "загрузка модов завершена, запущено: %d", modCount);
@@ -1880,6 +2821,16 @@ jobs:
               load_mods(env, app);
               send_log(env, app, "== MOD LOADER END ==");
 
+              if (p_field_static_get_value == NULL) {
+                  send_log(env, app, "ВНИМАНИЕ: il2cpp_field_static_get_value недоступна, get_static_object вернёт NULL");
+              }
+
+              /* Бесконечный цикл: этот поток уже привязан к домену IL2CPP, поэтому безопасно дёргать моды отсюда. */
+              while (g_tick_count > 0) {
+                  usleep(100000);
+                  for (int i = 0; i < g_tick_count; i++) g_ticks[i](&g_api);
+              }
+
               (*g_vm)->DetachCurrentThread(g_vm);
               return NULL;
           }
@@ -1948,9 +2899,9 @@ jobs:
 
               return version;
           }
-          EOF_21
+          EOF_23
           mkdir -p $(dirname settings.gradle.kts)
-          cat > settings.gradle.kts <<'EOF_22'
+          cat > settings.gradle.kts <<'EOF_24'
           pluginManagement {
               repositories {
                   google()
@@ -1967,7 +2918,7 @@ jobs:
           }
           rootProject.name = "MyLauncher"
           include(":app")
-          EOF_22
+          EOF_24
 
       - name: Build proxy library
         run: |
@@ -1977,7 +2928,7 @@ jobs:
           ls "$CLANG"
           mkdir -p app/src/main/assets/mods
           "$CLANG" -shared -fPIC -O2 -Wl,-z,max-page-size=16384 -o app/src/main/assets/libmain_proxy.so native/proxy.c -llog -ldl -landroid
-          "$CLANG" -shared -fPIC -O2 -Wl,-z,max-page-size=16384 -o app/src/main/assets/mods/demo_mod.so native/demo_mod.c
+          "$CLANG" -shared -fPIC -O2 -Wl,-z,max-page-size=16384 -o app/src/main/assets/mods/host_mod.so native/host_mod.c
           ls -l app/src/main/assets app/src/main/assets/mods
 
       - name: Create signing key
