@@ -522,15 +522,17 @@ jobs:
                   }
                   Logger.log("Путь лаунчера для хука: " + ctx.applicationInfo.sourceDir)
 
-                  // Пробный мод v1: лежит в assets самого лаунчера, встраиваем его в копию игры.
-                  val demoMod = try {
-                      ctx.assets.open("mods/demo_mod.so").use { it.readBytes() }
+                  // Встроенные моды лежат в assets самого лаунчера; кладём все в копию игры.
+                  val extraMap = LinkedHashMap<String, ByteArray>()
+                  try {
+                      for (name in ctx.assets.list("mods") ?: emptyArray()) {
+                          extraMap["assets/mods/" + name] = ctx.assets.open("mods/" + name).use { it.readBytes() }
+                          Logger.log("Мод для встраивания: " + name)
+                      }
                   } catch (e: Exception) {
-                      say("Нет пробного мода в лаунчере: $e")
-                      null
+                      say("Не удалось прочитать встроенные моды: " + e)
                   }
-                  val extraAssets: Map<String, ByteArray>? =
-                      if (demoMod != null) mapOf("assets/mods/demo_mod.so" to demoMod) else null
+                  val extraAssets: Map<String, ByteArray>? = if (extraMap.isEmpty()) null else extraMap
 
                   val work = File(ctx.filesDir, "clone")
                   work.deleteRecursively()
@@ -1462,20 +1464,26 @@ jobs:
           android.useAndroidX=true
           kotlin.code.style=official
           EOF_19
-          mkdir -p $(dirname native/demo_mod.c)
-          cat > native/demo_mod.c <<'EOF_20'
+          mkdir -p $(dirname native/host_mod.c)
+          cat > native/host_mod.c <<'EOF_20'
           /*
-           * Пробный мод v2: меняет скорость твоего персонажа.
-           * Обязательная функция: mylauncher_mod_init (один раз при загрузке).
-           * Необязательная: mylauncher_mod_tick (вызывается примерно 10 раз в секунду).
+           * Мод v3 «host settings»: меняет настройку комнаты (перезарядку убийства) и просит игру
+           * разослать её всем игрокам. Работает только если ты хост.
+           * Заодно пишет в лог устройство нужных классов, чтобы можно было доработать мод по факту.
            */
           #include <stdio.h>
+          #include <string.h>
 
           typedef void (*mlapi_log_fn)(const char *msg);
           typedef const void *(*mlapi_find_class_fn)(const char *ns, const char *name);
           typedef const void *(*mlapi_find_field_fn)(const void *klass, const char *name);
           typedef int (*mlapi_field_offset_fn)(const void *field);
           typedef void *(*mlapi_get_static_object_fn)(const void *klass, const char *fieldName);
+          typedef const void *(*mlapi_get_object_class_fn)(void *obj);
+          typedef const char *(*mlapi_class_name_fn)(const void *klass);
+          typedef const void *(*mlapi_find_method_fn)(const void *klass, const char *name, int argc);
+          typedef void *(*mlapi_invoke_fn)(const void *method, void *obj, void **args);
+          typedef void (*mlapi_dump_class_fn)(const void *klass);
 
           typedef struct {
               int version;
@@ -1484,82 +1492,146 @@ jobs:
               mlapi_find_field_fn find_field;
               mlapi_field_offset_fn field_offset;
               mlapi_get_static_object_fn get_static_object;
+              mlapi_get_object_class_fn get_object_class;
+              mlapi_class_name_fn class_name;
+              mlapi_find_method_fn find_method;
+              mlapi_invoke_fn invoke;
+              mlapi_dump_class_fn dump_class;
           } MlApi;
 
-          #define SPEED_MULTIPLIER 4.0f
+          #define TARGET_KILL_COOLDOWN 7.5f
 
-          static const void *g_playerControl = 0;
-          static int g_offMyPhysics = -1;
-          static int g_offSpeed = -1;
-          static int g_state = 0;          /* 0 = ещё не искали, 1 = ждём игрока, 2 = скорость применена */
-          static float g_target = 0.0f;
-          static int g_resets = 0;
+          static const void *g_cGameOptionsManager, *g_cGameManager, *g_cAmongUsClient;
+          static int g_ready = 0;
+          static int g_dumped = 0;
+          static int g_notHostLogged = 0;
+          static int g_waitLogged = 0;
+          static void *g_lastOptions = 0;
+
+          static void *read_ptr(void *obj, int offset) {
+              return *(void **) ((char *) obj + offset);
+          }
 
           __attribute__((visibility("default")))
           void mylauncher_mod_init(const MlApi *api) {
-              api->log("speed mod: старт");
-              if (api->version < 2 || api->get_static_object == 0) {
-                  api->log("speed mod: нужен API версии 2, мод отключён");
+              api->log("host mod: старт");
+              if (api->version < 3 || api->invoke == 0) {
+                  api->log("host mod: нужен API версии 3, мод отключён");
                   return;
               }
-
-              g_playerControl = api->find_class("", "PlayerControl");
-              const void *playerPhysics = api->find_class("", "PlayerPhysics");
-              if (g_playerControl == 0 || playerPhysics == 0) {
-                  api->log("speed mod: не найдены классы PlayerControl/PlayerPhysics");
-                  return;
-              }
-
-              const void *fMyPhysics = api->find_field(g_playerControl, "MyPhysics");
-              const void *fSpeed = api->find_field(playerPhysics, "Speed");
-              if (fMyPhysics == 0 || fSpeed == 0) {
-                  api->log("speed mod: не найдены поля MyPhysics/Speed");
-                  return;
-              }
-
-              g_offMyPhysics = api->field_offset(fMyPhysics);
-              g_offSpeed = api->field_offset(fSpeed);
-              char buf[160];
-              sprintf(buf, "speed mod: готов, смещения: MyPhysics=%d, Speed=%d. Зайди в лобби или игру.",
-                      g_offMyPhysics, g_offSpeed);
+              g_cGameOptionsManager = api->find_class("", "GameOptionsManager");
+              g_cGameManager = api->find_class("", "GameManager");
+              g_cAmongUsClient = api->find_class("", "AmongUsClient");
+              char buf[200];
+              sprintf(buf, "host mod: классы GameOptionsManager=%s GameManager=%s AmongUsClient=%s",
+                      g_cGameOptionsManager ? "да" : "НЕТ",
+                      g_cGameManager ? "да" : "НЕТ",
+                      g_cAmongUsClient ? "да" : "НЕТ");
               api->log(buf);
+              g_ready = (g_cGameOptionsManager && g_cGameManager && g_cAmongUsClient);
+              if (g_ready) api->log("host mod: готов. Создай комнату (стань хостом) и зайди в лобби.");
+          }
+
+          /* Возвращает 1, если мы хост. -1, если не удалось определить. */
+          static int am_host(const MlApi *api, void *client) {
+              const void *m = api->find_method(g_cAmongUsClient, "get_AmHost", 0);
+              if (m == 0) return -1;
+              void *boxed = api->invoke(m, client, 0);
+              if (boxed == 0) return -1;
+              return *(unsigned char *) ((char *) boxed + 16) ? 1 : 0;
           }
 
           __attribute__((visibility("default")))
           void mylauncher_mod_tick(const MlApi *api) {
-              if (g_offMyPhysics < 0 || g_offSpeed < 0) return;
+              if (!g_ready) return;
 
-              void *local = api->get_static_object(g_playerControl, "LocalPlayer");
-              if (local == 0) {
-                  if (g_state != 1) {
-                      g_state = 1;
-                      api->log("speed mod: игрока пока нет, жду (зайди в лобби или игру)");
+              void *manager = api->get_static_object(g_cGameOptionsManager, "<Instance>k__BackingField");
+              void *client = api->get_static_object(g_cAmongUsClient, "<Instance>k__BackingField");
+              void *gm = api->get_static_object(g_cGameManager, "<Instance>k__BackingField");
+              if (manager == 0 || client == 0 || gm == 0) {
+                  if (!g_waitLogged) {
+                      g_waitLogged = 1;
+                      api->log("host mod: комнаты ещё нет, жду (создай комнату и зайди в лобби)");
                   }
                   return;
               }
 
-              void *physics = *(void **) ((char *) local + g_offMyPhysics);
-              if (physics == 0) return;
-
-              float *speed = (float *) ((char *) physics + g_offSpeed);
-              if (g_state != 2) {
-                  float original = *speed;
-                  g_target = original * SPEED_MULTIPLIER;
-                  char buf[160];
-                  sprintf(buf, "speed mod: игрок найден. Скорость была %.2f, ставлю %.2f", original, g_target);
-                  api->log(buf);
-                  g_state = 2;
-              }
-              if (*speed != g_target) {
-                  g_resets++;
-                  if (g_resets <= 5) {
-                      char buf[160];
-                      sprintf(buf, "speed mod: игра сбросила скорость на %.2f (раз: %d), возвращаю %.2f",
-                              *speed, g_resets, g_target);
-                      api->log(buf);
+              int host = am_host(api, client);
+              if (host != 1) {
+                  if (!g_notHostLogged) {
+                      g_notHostLogged = 1;
+                      api->log(host == 0 ? "host mod: ты не хост, ничего не меняю"
+                                         : "host mod: не удалось определить, хост ли ты");
                   }
-                  *speed = g_target;
+                  return;
               }
+
+              /* Ищем объект текущих настроек: имя поля заранее не известно, перебираем варианты. */
+              const char *names[] = { "currentNormalGameOptions", "currentGameOptions", "normalGameOptions" };
+              void *opts = 0;
+              const char *usedName = 0;
+              for (int i = 0; i < 3 && opts == 0; i++) {
+                  const void *f = api->find_field(g_cGameOptionsManager, names[i]);
+                  if (f == 0) continue;
+                  int off = api->field_offset(f);
+                  if (off < 0) continue;
+                  void *candidate = read_ptr(manager, off);
+                  if (candidate != 0) { opts = candidate; usedName = names[i]; }
+              }
+
+              if (!g_dumped) {
+                  g_dumped = 1;
+                  api->dump_class(g_cGameOptionsManager);
+                  api->dump_class(api->get_object_class(gm));
+                  if (opts != 0) api->dump_class(api->get_object_class(opts));
+              }
+
+              if (opts == 0) {
+                  api->log("host mod: объект настроек не найден (смотри DUMP выше)");
+                  return;
+              }
+              if (opts == g_lastOptions) return; /* уже применили для этой комнаты */
+
+              const void *optsClass = api->get_object_class(opts);
+              char buf[240];
+              sprintf(buf, "host mod: настройки найдены через поле %s, класс %s", usedName, api->class_name(optsClass));
+              api->log(buf);
+
+              const void *fKill = api->find_field(optsClass, "KillCooldown");
+              if (fKill == 0) fKill = api->find_field(optsClass, "<KillCooldown>k__BackingField");
+              if (fKill == 0) {
+                  api->log("host mod: поле KillCooldown не найдено в этом классе (смотри DUMP выше)");
+                  g_lastOptions = opts;
+                  return;
+              }
+              int off = api->field_offset(fKill);
+              float *kill = (float *) ((char *) opts + off);
+              sprintf(buf, "host mod: KillCooldown смещение %d, сейчас %.2f, ставлю %.2f", off, *kill, TARGET_KILL_COOLDOWN);
+              api->log(buf);
+              *kill = TARGET_KILL_COOLDOWN;
+
+              /* Просим игру разослать настройки: GameManager.LogicOptions.SyncOptions() */
+              const void *fLogic = api->find_field(g_cGameManager, "<LogicOptions>k__BackingField");
+              if (fLogic == 0) fLogic = api->find_field(g_cGameManager, "LogicOptions");
+              if (fLogic == 0) {
+                  api->log("host mod: поле LogicOptions не найдено, рассылка не выполнена");
+                  g_lastOptions = opts;
+                  return;
+              }
+              void *logic = read_ptr(gm, api->field_offset(fLogic));
+              if (logic == 0) {
+                  api->log("host mod: LogicOptions пока пуст, попробую позже");
+                  return;
+              }
+              const void *sync = api->find_method(api->get_object_class(logic), "SyncOptions", 0);
+              if (sync == 0) {
+                  api->log("host mod: метод SyncOptions не найден, рассылка не выполнена");
+                  g_lastOptions = opts;
+                  return;
+              }
+              api->invoke(sync, logic, 0);
+              api->log("host mod: SyncOptions вызван. Открой настройки комнаты и проверь перезарядку убийства.");
+              g_lastOptions = opts;
           }
           EOF_20
           mkdir -p $(dirname native/proxy.c)
@@ -1596,6 +1668,12 @@ jobs:
           typedef const void *(*il2cpp_class_get_field_from_name_t)(const void *klass, const char *name);
           typedef int (*il2cpp_field_get_offset_t)(const void *field);
           typedef void (*il2cpp_field_static_get_value_t)(void *field, void *value);
+          typedef const void *(*il2cpp_object_get_class_t)(void *obj);
+          typedef const void *(*il2cpp_class_get_method_from_name_t)(const void *klass, const char *name, int argc);
+          typedef void *(*il2cpp_runtime_invoke_t)(const void *method, void *obj, void **params, void **exc);
+          typedef const void *(*il2cpp_class_get_methods_t)(const void *klass, void **iter);
+          typedef const char *(*il2cpp_method_get_name_t)(const void *method);
+          typedef unsigned int (*il2cpp_method_get_param_count_t)(const void *method);
 
           static il2cpp_domain_get_t p_domain_get;
           static il2cpp_domain_get_assemblies_t p_domain_get_assemblies;
@@ -1611,6 +1689,12 @@ jobs:
           static il2cpp_class_get_field_from_name_t p_class_get_field_from_name;
           static il2cpp_field_get_offset_t p_field_get_offset;
           static il2cpp_field_static_get_value_t p_field_static_get_value;
+          static il2cpp_object_get_class_t p_object_get_class;
+          static il2cpp_class_get_method_from_name_t p_class_get_method_from_name;
+          static il2cpp_runtime_invoke_t p_runtime_invoke;
+          static il2cpp_class_get_methods_t p_class_get_methods;
+          static il2cpp_method_get_name_t p_method_get_name;
+          static il2cpp_method_get_param_count_t p_method_get_param_count;
 
           /* Для модуля поиска классов по всем сборкам сразу (мод не обязан знать, в какой сборке что лежит). */
           static const void **g_images;
@@ -1702,6 +1786,12 @@ jobs:
               p_class_get_field_from_name = (il2cpp_class_get_field_from_name_t) dlsym(h, "il2cpp_class_get_field_from_name");
               p_field_get_offset = (il2cpp_field_get_offset_t) dlsym(h, "il2cpp_field_get_offset");
               p_field_static_get_value = (il2cpp_field_static_get_value_t) dlsym(h, "il2cpp_field_static_get_value");
+              p_object_get_class = (il2cpp_object_get_class_t) dlsym(h, "il2cpp_object_get_class");
+              p_class_get_method_from_name = (il2cpp_class_get_method_from_name_t) dlsym(h, "il2cpp_class_get_method_from_name");
+              p_runtime_invoke = (il2cpp_runtime_invoke_t) dlsym(h, "il2cpp_runtime_invoke");
+              p_class_get_methods = (il2cpp_class_get_methods_t) dlsym(h, "il2cpp_class_get_methods");
+              p_method_get_name = (il2cpp_method_get_name_t) dlsym(h, "il2cpp_method_get_name");
+              p_method_get_param_count = (il2cpp_method_get_param_count_t) dlsym(h, "il2cpp_method_get_param_count");
 
               return p_domain_get && p_domain_get_assemblies && p_assembly_get_image && p_image_get_class_count
                   && p_image_get_class && p_class_get_name && p_class_get_fields && p_field_get_name && p_thread_attach
@@ -1768,7 +1858,78 @@ jobs:
           typedef const void *(*mlapi_find_field_fn)(const void *klass, const char *name);
           typedef int (*mlapi_field_offset_fn)(const void *field);
 
+          static const void *api_get_object_class(void *obj) {
+              if (obj == NULL || p_object_get_class == NULL) return NULL;
+              return p_object_get_class(obj);
+          }
+
+          static const char *api_class_name(const void *klass) {
+              if (klass == NULL) return "(null)";
+              const char *n = p_class_get_name(klass);
+              return n != NULL ? n : "(?)";
+          }
+
+          static const void *api_find_method(const void *klass, const char *name, int argc) {
+              if (klass == NULL || p_class_get_method_from_name == NULL) return NULL;
+              return p_class_get_method_from_name(klass, name, argc);
+          }
+
+          /* Вызывает managed-метод. Возвращает результат (boxed) или NULL; исключение игры не роняет процесс. */
+          static void *api_invoke(const void *method, void *obj, void **args) {
+              if (method == NULL || p_runtime_invoke == NULL) return NULL;
+              void *exc = NULL;
+              void *res = p_runtime_invoke(method, obj, args, &exc);
+              if (exc != NULL) {
+                  api_log("invoke: игровой метод бросил исключение");
+                  return NULL;
+              }
+              return res;
+          }
+
+          /* Пишет в лог поля (с положением в объекте) и методы класса: чтобы знать, что есть у нас под рукой. */
+          static void api_dump_class(const void *klass) {
+              if (klass == NULL) return;
+              char head[200];
+              snprintf(head, sizeof(head), "== DUMP %s ==", api_class_name(klass));
+              api_log(head);
+
+              char line[620];
+              char item[160];
+              line[0] = 0;
+              void *iter = NULL;
+              const void *f;
+              api_log("поля:");
+              while ((f = p_class_get_fields(klass, &iter)) != NULL) {
+                  const char *fname = p_field_get_name(f);
+                  snprintf(item, sizeof(item), "%s@%d, ", fname != NULL ? fname : "?", p_field_get_offset(f));
+                  if (strlen(line) + strlen(item) >= sizeof(line)) { api_log(line); line[0] = 0; }
+                  strcat(line, item);
+              }
+              if (line[0]) api_log(line);
+
+              if (p_class_get_methods != NULL && p_method_get_name != NULL) {
+                  api_log("методы:");
+                  line[0] = 0;
+                  iter = NULL;
+                  const void *m;
+                  while ((m = p_class_get_methods(klass, &iter)) != NULL) {
+                      const char *mname = p_method_get_name(m);
+                      int pc = p_method_get_param_count != NULL ? (int) p_method_get_param_count(m) : -1;
+                      snprintf(item, sizeof(item), "%s(%d), ", mname != NULL ? mname : "?", pc);
+                      if (strlen(line) + strlen(item) >= sizeof(line)) { api_log(line); line[0] = 0; }
+                      strcat(line, item);
+                  }
+                  if (line[0]) api_log(line);
+              }
+              api_log("== DUMP END ==");
+          }
+
           typedef void *(*mlapi_get_static_object_fn)(const void *klass, const char *fieldName);
+          typedef const void *(*mlapi_get_object_class_fn)(void *obj);
+          typedef const char *(*mlapi_class_name_fn)(const void *klass);
+          typedef const void *(*mlapi_find_method_fn)(const void *klass, const char *name, int argc);
+          typedef void *(*mlapi_invoke_fn)(const void *method, void *obj, void **args);
+          typedef void (*mlapi_dump_class_fn)(const void *klass);
 
           typedef struct {
               int version;
@@ -1776,7 +1937,12 @@ jobs:
               mlapi_find_class_fn find_class;
               mlapi_find_field_fn find_field;
               mlapi_field_offset_fn field_offset;
-              mlapi_get_static_object_fn get_static_object; /* появилось в v2, лежит в конце: моды v1 не ломаются */
+              mlapi_get_static_object_fn get_static_object; /* v2 */
+              mlapi_get_object_class_fn get_object_class;   /* v3 и далее: новые поля только в конец */
+              mlapi_class_name_fn class_name;
+              mlapi_find_method_fn find_method;
+              mlapi_invoke_fn invoke;
+              mlapi_dump_class_fn dump_class;
           } MlApi;
 
           typedef void (*mod_init_fn)(const MlApi *api);
@@ -1850,12 +2016,17 @@ jobs:
                   snprintf(msg, sizeof(msg), "запускаю мод: %s", fname);
                   api_log(msg);
 
-                  g_api.version = 2;
+                  g_api.version = 3;
                   g_api.log = api_log;
                   g_api.find_class = api_find_class;
                   g_api.find_field = api_find_field;
                   g_api.field_offset = api_field_offset;
                   g_api.get_static_object = api_get_static_object;
+                  g_api.get_object_class = api_get_object_class;
+                  g_api.class_name = api_class_name;
+                  g_api.find_method = api_find_method;
+                  g_api.invoke = api_invoke;
+                  g_api.dump_class = api_dump_class;
                   init(&g_api);
 
                   mod_tick_fn tick = (mod_tick_fn) dlsym(h, "mylauncher_mod_tick");
@@ -2055,7 +2226,7 @@ jobs:
           ls "$CLANG"
           mkdir -p app/src/main/assets/mods
           "$CLANG" -shared -fPIC -O2 -Wl,-z,max-page-size=16384 -o app/src/main/assets/libmain_proxy.so native/proxy.c -llog -ldl -landroid
-          "$CLANG" -shared -fPIC -O2 -Wl,-z,max-page-size=16384 -o app/src/main/assets/mods/demo_mod.so native/demo_mod.c
+          "$CLANG" -shared -fPIC -O2 -Wl,-z,max-page-size=16384 -o app/src/main/assets/mods/host_mod.so native/host_mod.c
           ls -l app/src/main/assets app/src/main/assets/mods
 
       - name: Create signing key
