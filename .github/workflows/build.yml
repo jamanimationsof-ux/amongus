@@ -1486,13 +1486,14 @@ jobs:
               mlapi_get_static_object_fn get_static_object;
           } MlApi;
 
-          #define SPEED_MULTIPLIER 2.0f
+          #define SPEED_MULTIPLIER 4.0f
 
           static const void *g_playerControl = 0;
           static int g_offMyPhysics = -1;
           static int g_offSpeed = -1;
           static int g_state = 0;          /* 0 = ещё не искали, 1 = ждём игрока, 2 = скорость применена */
           static float g_target = 0.0f;
+          static int g_resets = 0;
 
           __attribute__((visibility("default")))
           void mylauncher_mod_init(const MlApi *api) {
@@ -1549,7 +1550,16 @@ jobs:
                   api->log(buf);
                   g_state = 2;
               }
-              if (*speed != g_target) *speed = g_target;
+              if (*speed != g_target) {
+                  g_resets++;
+                  if (g_resets <= 5) {
+                      char buf[160];
+                      sprintf(buf, "speed mod: игра сбросила скорость на %.2f (раз: %d), возвращаю %.2f",
+                              *speed, g_resets, g_target);
+                      api->log(buf);
+                  }
+                  *speed = g_target;
+              }
           }
           EOF_20
           mkdir -p $(dirname native/proxy.c)
