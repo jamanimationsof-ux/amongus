@@ -3,7 +3,7 @@ name: Build mods
 on:
   push:
     paths:
-      - 'mods/**'
+      - 'mods/*.c'
   workflow_dispatch:
 
 jobs:
@@ -26,10 +26,10 @@ jobs:
             count=$((count+1))
           done
           echo "Собрано модов: $count"
-          ls -l out
-          [ "$count" -gt 0 ]
+          if [ "$count" -eq 0 ]; then echo "В папке mods нет файлов .c, собирать нечего"; fi
 
       - uses: actions/upload-artifact@v4
         with:
           name: mods
           path: out/*.so
+          if-no-files-found: ignore
