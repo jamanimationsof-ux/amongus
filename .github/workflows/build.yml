@@ -1837,7 +1837,11 @@ jobs:
           typedef const char *(*mlapi_get_config_fn)(const char *key);
           typedef int (*mlapi_get_static_int_fn)(const void *klass, const char *fieldName, int *out);
 
-          typedef struct {
+          typedef struct MlApi MlApi;
+          typedef void (*mlapi_task_fn)(const MlApi *api, void *arg);
+          typedef int (*mlapi_run_on_main_fn)(mlapi_task_fn fn, void *arg);
+
+          struct MlApi {
               int version;
               mlapi_log_fn log;
               mlapi_find_class_fn find_class;
@@ -1851,7 +1855,8 @@ jobs:
               mlapi_dump_class_fn dump_class;
               mlapi_get_config_fn get_config;
               mlapi_get_static_int_fn get_static_int;
-          } MlApi;
+              mlapi_run_on_main_fn run_on_main;
+          };
 
           /* Тип: F = float, I = int (4 байта), B = bool (1 байт). */
           typedef struct { const char *key; char type; } Setting;
@@ -2168,6 +2173,21 @@ jobs:
               }
           }
 
+          typedef struct { int rv; unsigned char canOverride; void *local; } RoleTask;
+
+          /* Выполняется в главном потоке игры. */
+          static void task_set_role(const MlApi *api, void *arg) {
+              RoleTask *t = (RoleTask *) arg;
+              const void *rpc = api->find_method(g_cPlayerControl, "RpcSetRole", 2);
+              if (rpc == 0) {
+                  api->log("host mod: RpcSetRole не найден (главный поток)");
+                  return;
+              }
+              void *args[2] = { &t->rv, &t->canOverride };
+              api->invoke(rpc, t->local, args);
+              api->log("host mod: RpcSetRole выполнен в главном потоке");
+          }
+
           /* Назначает хосту выбранную роль, когда партия началась и роли уже раздали. */
           static void handle_force_role(const MlApi *api) {
               const char *roleName = cfg(api, "ForceRoleSelf");
@@ -2212,10 +2232,17 @@ jobs:
                   g_roleDone = 1;
                   return;
               }
-              unsigned char canOverride = 1;
-              void *args[2] = { &rv, &canOverride };
-              api->invoke(rpc, local, args);
-              sprintf(buf, "host mod: вызван RpcSetRole на %s (значение %d), проверю результат", roleName, rv);
+              static RoleTask task;
+              task.rv = rv;
+              task.canOverride = 1;
+              task.local = local;
+              if (api->version >= 6 && api->run_on_main != 0 && api->run_on_main(task_set_role, &task)) {
+                  sprintf(buf, "host mod: смена роли на %s (значение %d) поставлена в очередь главного потока", roleName, rv);
+              } else {
+                  void *args[2] = { &rv, &task.canOverride };
+                  api->invoke(rpc, local, args);
+                  sprintf(buf, "host mod: RpcSetRole на %s вызван из фонового потока (главный хук не работает)", roleName);
+              }
               api->log(buf);
               g_roleDone = 1;
               g_sinceRole = 0; /* дальше читаем роль обратно через 1,5 / 5 / 12 секунд */
@@ -2307,6 +2334,7 @@ jobs:
           EOF_22
           mkdir -p $(dirname native/proxy.c)
           cat > native/proxy.c <<'EOF_23'
+          #define _GNU_SOURCE
           #include <jni.h>
           #include <dlfcn.h>
           #include <string.h>
@@ -2318,6 +2346,9 @@ jobs:
           #include <android/asset_manager_jni.h>
           #include <stdio.h>
           #include <sys/stat.h>
+          #include <sys/mman.h>
+          #include <sys/syscall.h>
+          #include <stdint.h>
           #include <sys/types.h>
 
           #define TAG "MyLauncherProxy"
@@ -2372,6 +2403,9 @@ jobs:
           static size_t g_image_count;
 
           static JavaVM *g_vm;
+          static jobject g_app_global;
+          static pid_t g_probeTid;
+          static pid_t my_tid(void) { return (pid_t) syscall(__NR_gettid); }
           static volatile char g_path[512] = "@@APK_PATH_MARKER@@";
 
           static JNIEnv *get_env(JavaVM *vm) {
@@ -2409,7 +2443,7 @@ jobs:
           }
 
           /* Шлёт строку в лог лаунчера (dev.mylauncher) тем же способом, каким мы показываем toast. */
-          static void send_log(JNIEnv *env, jobject app, const char *msg) {
+          static void send_log_impl(JNIEnv *env, jobject app, const char *msg) {
               jclass intentCls = (*env)->FindClass(env, "android/content/Intent");
               if (intentCls == NULL) { (*env)->ExceptionClear(env); return; }
               jmethodID ctor = (*env)->GetMethodID(env, intentCls, "<init>", "(Ljava/lang/String;)V");
@@ -2435,6 +2469,12 @@ jobs:
               jmethodID sendBroadcast = (*env)->GetMethodID(env, ctxCls, "sendBroadcast", "(Landroid/content/Intent;)V");
               (*env)->CallVoidMethod(env, app, sendBroadcast, intent);
               if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+          }
+
+          static void send_log(JNIEnv *env, jobject app, const char *msg) {
+              if ((*env)->PushLocalFrame(env, 32) < 0) return;
+              send_log_impl(env, app, msg);
+              (*env)->PopLocalFrame(env, NULL);
           }
 
           static int il2cpp_bind(void) {
@@ -2491,9 +2531,12 @@ jobs:
               char buf[700];
               snprintf(buf, sizeof(buf), "[MOD] %s", msg);
               __android_log_print(ANDROID_LOG_INFO, TAG, "%s", buf);
-              if (g_mod_env != NULL && g_mod_app != NULL) {
-                  send_log(g_mod_env, g_mod_app, buf);
+              if (g_app_global == NULL || g_vm == NULL) return;
+              JNIEnv *env = NULL;
+              if ((*g_vm)->GetEnv(g_vm, (void **) &env, JNI_VERSION_1_6) != JNI_OK) {
+                  if ((*g_vm)->AttachCurrentThread(g_vm, &env, NULL) != JNI_OK) return;
               }
+              send_log(env, g_app_global, buf);
           }
 
           static const void *api_find_class(const char *ns, const char *name) {
@@ -2618,6 +2661,9 @@ jobs:
               api_log("== DUMP END ==");
           }
 
+          typedef struct MlApi MlApi;
+          typedef void (*mlapi_task_fn)(const MlApi *api, void *arg);
+          typedef int (*mlapi_run_on_main_fn)(mlapi_task_fn fn, void *arg);
           typedef void *(*mlapi_get_static_object_fn)(const void *klass, const char *fieldName);
           typedef const void *(*mlapi_get_object_class_fn)(void *obj);
           typedef const char *(*mlapi_class_name_fn)(const void *klass);
@@ -2627,7 +2673,7 @@ jobs:
           typedef const char *(*mlapi_get_config_fn)(const char *key);
           typedef int (*mlapi_get_static_int_fn)(const void *klass, const char *fieldName, int *out);
 
-          typedef struct {
+          struct MlApi {
               int version;
               mlapi_log_fn log;
               mlapi_find_class_fn find_class;
@@ -2641,7 +2687,8 @@ jobs:
               mlapi_dump_class_fn dump_class;
               mlapi_get_config_fn get_config;               /* v4: значения из файлов *.cfg рядом с модами */
               mlapi_get_static_int_fn get_static_int;       /* v5: числовые статические поля и константы перечислений */
-          } MlApi;
+              mlapi_run_on_main_fn run_on_main;             /* v6: выполнить функцию в главном потоке игры */
+          };
 
           typedef void (*mod_init_fn)(const MlApi *api);
           typedef void (*mod_tick_fn)(const MlApi *api);
@@ -2649,6 +2696,119 @@ jobs:
           static MlApi g_api;
           static mod_tick_fn g_ticks[16];
           static int g_tick_count = 0;
+
+          /* ===== Выполнение в главном потоке игры ===== */
+          typedef void (*mod_main_tick_fn)(const MlApi *api);
+          typedef struct { mlapi_task_fn fn; void *arg; } MainTask;
+          static MainTask g_mainQueue[64];
+          static int g_mqHead = 0, g_mqTail = 0;
+          static pthread_mutex_t g_mqLock = PTHREAD_MUTEX_INITIALIZER;
+          static mod_main_tick_fn g_mainTicks[16];
+          static int g_mainTickCount = 0;
+          static volatile int g_mainHookActive = 0;
+          static int g_frameCount = 0;
+
+          /* Ставит задачу в очередь главного потока. Возвращает 1, если принята (0 = хук не работает, делай сам). */
+          static int api_run_on_main(mlapi_task_fn fn, void *arg) {
+              if (!g_mainHookActive || fn == NULL) return 0;
+              int ok = 0;
+              pthread_mutex_lock(&g_mqLock);
+              int next = (g_mqTail + 1) % 64;
+              if (next != g_mqHead) {
+                  g_mainQueue[g_mqTail].fn = fn;
+                  g_mainQueue[g_mqTail].arg = arg;
+                  g_mqTail = next;
+                  ok = 1;
+              }
+              pthread_mutex_unlock(&g_mqLock);
+              return ok;
+          }
+
+          /* Вызывается из главного потока игры каждый кадр. */
+          static void run_main_work(void) {
+              if (g_frameCount == 0) {
+                  char m[160];
+                  snprintf(m, sizeof(m), "main hook: первый кадр, поток %d (поток модов %d): %s",
+                           (int) my_tid(), (int) g_probeTid, my_tid() != g_probeTid ? "это другой поток, как и нужно" : "тот же поток");
+                  api_log(m);
+              }
+              g_frameCount++;
+              if (g_frameCount == 600) api_log("main hook: прошло 600 кадров, игра работает");
+
+              for (int i = 0; i < g_mainTickCount; i++) g_mainTicks[i](&g_api);
+
+              for (;;) {
+                  MainTask t;
+                  pthread_mutex_lock(&g_mqLock);
+                  if (g_mqHead == g_mqTail) { pthread_mutex_unlock(&g_mqLock); break; }
+                  t = g_mainQueue[g_mqHead];
+                  g_mqHead = (g_mqHead + 1) % 64;
+                  pthread_mutex_unlock(&g_mqLock);
+                  t.fn(&g_api, t.arg);
+              }
+          }
+
+          /* Перехват: первые 16 байт функции заменяются на «ldr x16, #8; br x16; адрес». */
+          typedef void (*hook_fn)(void *self, const void *method);
+          static void *g_hookTarget = NULL;
+          static unsigned char g_hookSaved[16];
+          static unsigned char g_hookPatch[16];
+
+          static void write_code(void *addr, const unsigned char *bytes, size_t len) {
+              memcpy(addr, bytes, len);
+              __builtin___clear_cache((char *) addr, (char *) addr + len);
+          }
+
+          static void hooked_main(void *self, const void *method) {
+              hook_fn orig = (hook_fn) g_hookTarget;
+              write_code(g_hookTarget, g_hookSaved, 16); /* возвращаем оригинал, вызываем, ставим перехват снова */
+              orig(self, method);
+              write_code(g_hookTarget, g_hookPatch, 16);
+              run_main_work();
+          }
+
+          static int install_main_hook(void) {
+              static const struct { const char *cls; const char *method; } cands[] = {
+                  { "HudManager", "Update" }, { "GameStartManager", "Update" }, { "PlayerControl", "FixedUpdate" }
+              };
+              char m[260];
+              for (int i = 0; i < 3; i++) {
+                  const void *klass = api_find_class(NULL, cands[i].cls);
+                  if (klass == NULL) continue;
+                  const void *method = api_find_method(klass, cands[i].method, 0);
+                  if (method == NULL) continue;
+                  void *addr = *(void **) method; /* первое поле MethodInfo: указатель на код */
+                  Dl_info info;
+                  if (addr == NULL || !dladdr(addr, &info) || info.dli_fname == NULL || strstr(info.dli_fname, "libil2cpp") == NULL) {
+                      snprintf(m, sizeof(m), "main hook: адрес %s.%s вне libil2cpp, пропускаю", cands[i].cls, cands[i].method);
+                      api_log(m);
+                      continue;
+                  }
+                  long ps = sysconf(_SC_PAGESIZE);
+                  uintptr_t page = (uintptr_t) addr & ~((uintptr_t) ps - 1);
+                  size_t span = ((uintptr_t) addr + 16) - page;
+                  if (mprotect((void *) page, span, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+                      snprintf(m, sizeof(m), "main hook: не удалось открыть память для записи (mprotect отказал)");
+                      api_log(m);
+                      return 0;
+                  }
+                  memcpy(g_hookSaved, addr, 16);
+                  uint32_t ldr = 0x58000050, br = 0xD61F0200;
+                  uint64_t target = (uint64_t) (uintptr_t) hooked_main;
+                  memcpy(g_hookPatch, &ldr, 4);
+                  memcpy(g_hookPatch + 4, &br, 4);
+                  memcpy(g_hookPatch + 8, &target, 8);
+                  g_hookTarget = addr;
+                  write_code(addr, g_hookPatch, 16);
+                  g_mainHookActive = 1;
+                  snprintf(m, sizeof(m), "main hook: установлен на %s.%s (смещение в библиотеке 0x%lx)",
+                           cands[i].cls, cands[i].method, (unsigned long) ((uintptr_t) addr - (uintptr_t) info.dli_fbase));
+                  api_log(m);
+                  return 1;
+              }
+              api_log("main hook: подходящая функция не найдена, моды останутся в фоновом потоке");
+              return 0;
+          }
 
           /* --- Настройки из файлов *.cfg (строки вида ключ=значение) --- */
           static char g_cfg_keys[64][48];
@@ -2750,7 +2910,7 @@ jobs:
               }
               AAssetDir_close(dir);
 
-              g_api.version = 5;
+              g_api.version = 6;
               g_api.log = api_log;
               g_api.find_class = api_find_class;
               g_api.find_field = api_find_field;
@@ -2763,6 +2923,7 @@ jobs:
               g_api.dump_class = api_dump_class;
               g_api.get_config = api_get_config;
               g_api.get_static_int = api_get_static_int;
+              g_api.run_on_main = api_run_on_main;
 
               /* Проход 2: запускаем моды. */
               int modCount = 0;
@@ -2788,6 +2949,11 @@ jobs:
                   api_log(msg);
                   init(&g_api);
 
+                  mod_main_tick_fn mainTick = (mod_main_tick_fn) dlsym(h, "mylauncher_mod_main_tick");
+                  if (mainTick != NULL && g_mainTickCount < 16) {
+                      g_mainTicks[g_mainTickCount++] = mainTick;
+                      api_log("у мода есть mylauncher_mod_main_tick (главный поток)");
+                  }
                   mod_tick_fn tick = (mod_tick_fn) dlsym(h, "mylauncher_mod_tick");
                   if (tick != NULL && g_tick_count < 16) {
                       g_ticks[g_tick_count++] = tick;
@@ -2810,6 +2976,8 @@ jobs:
               if ((*g_vm)->AttachCurrentThread(g_vm, &env, NULL) != JNI_OK) return NULL;
               jobject app = current_app(env);
               if (app == NULL) { (*g_vm)->DetachCurrentThread(g_vm); return NULL; }
+              g_app_global = (*env)->NewGlobalRef(env, app);
+              g_probeTid = my_tid();
 
               if (!il2cpp_bind()) {
                   send_log(env, app, "IL2CPP PROBE: не удалось получить функции il2cpp_* из памяти процесса");
@@ -2876,6 +3044,8 @@ jobs:
               send_log(env, app, "== MOD LOADER ==");
               load_mods(env, app);
               send_log(env, app, "== MOD LOADER END ==");
+
+              install_main_hook();
 
               if (p_field_static_get_value == NULL) {
                   send_log(env, app, "ВНИМАНИЕ: il2cpp_field_static_get_value недоступна, get_static_object вернёт NULL");
