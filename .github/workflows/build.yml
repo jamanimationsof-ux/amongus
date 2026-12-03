@@ -2,6 +2,8 @@ name: Build APK
 
 on:
   push:
+    paths-ignore:
+      - 'mods/**'
   workflow_dispatch:
 
 jobs:
@@ -461,6 +463,7 @@ jobs:
           import android.content.pm.PackageInstaller
           import android.os.Build
           import java.io.File
+          import java.util.zip.ZipFile
 
           object Clone {
               const val OLD_PKG = "com.innersloth.spacemafia"
@@ -487,6 +490,58 @@ jobs:
                       return out
                   }
                   return null
+              }
+
+              private fun safeName(n: String): String = n.replace(Regex("[^A-Za-z0-9._-]"), "_")
+
+              private fun addUserFile(extraMap: MutableMap<String, ByteArray>, name: String, data: ByteArray, source: String) {
+                  val key = "assets/mods/" + name
+                  if (extraMap.containsKey(key)) {
+                      Logger.log("Имя занято, пропущен: " + source)
+                      return
+                  }
+                  extraMap[key] = data
+                  Logger.log("Пользовательский мод встроен: " + source + " -> " + name + " (" + data.size / 1024 + " КБ)")
+              }
+
+              /** Встраивает в копию включённые моды из списка лаунчера: .so как есть, из .zip берёт .so и .cfg. */
+              private fun embedUserMods(ctx: Context, extraMap: MutableMap<String, ByteArray>) {
+                  val store = ModStore(ctx)
+                  for (m in store.list()) {
+                      if (!m.enabled) {
+                          Logger.log("Мод выключен, пропущен: " + m.name)
+                          continue
+                      }
+                      val f = store.path(m.name)
+                      val lower = m.name.lowercase()
+                      try {
+                          if (lower.endsWith(".so")) {
+                              addUserFile(extraMap, safeName(m.name), f.readBytes(), m.name)
+                          } else if (lower.endsWith(".zip")) {
+                              var found = 0
+                              ZipFile(f).use { zip ->
+                                  for (e in zip.entries()) {
+                                      if (e.isDirectory) continue
+                                      val base = e.name.substringAfterLast('/')
+                                      val bl = base.lowercase()
+                                      if (!(bl.endsWith(".so") || bl.endsWith(".cfg"))) continue
+                                      if (e.size > 64L * 1024 * 1024) continue
+                                      val data = zip.getInputStream(e).use { it.readBytes() }
+                                      addUserFile(extraMap, safeName(base), data, m.name + ": " + base)
+                                      found++
+                                  }
+                              }
+                              if (found == 0) {
+                                  Logger.log("В архиве " + m.name + " нет файлов .so или .cfg. Это не мод для Among Hosters: " +
+                                      "ПК-моды на BepInEx на Android не работают")
+                              }
+                          } else {
+                              Logger.log("Формат не поддерживается, пропущен: " + m.name)
+                          }
+                      } catch (e: Exception) {
+                          Logger.log("Ошибка чтения мода " + m.name + ": " + e)
+                      }
+                  }
               }
 
               fun cleanup(ctx: Context) {
@@ -536,6 +591,7 @@ jobs:
                   val cfg = HostSettings.buildConfig(ctx)
                   extraMap["assets/mods/host_settings.cfg"] = cfg.toByteArray()
                   Logger.log("Файл настроек для копии:\n" + cfg)
+                  embedUserMods(ctx, extraMap)
                   val extraAssets: Map<String, ByteArray>? = extraMap
 
                   val work = File(ctx.filesDir, "clone")
@@ -1249,7 +1305,7 @@ jobs:
                   modsBox.removeAllViews()
                   val mods = store.list()
                   if (mods.isEmpty()) {
-                      modsBox.addView(text("Модов пока нет", 14f, Color.GRAY))
+                      modsBox.addView(text("Модов пока нет. Подходят файлы .so и архивы .zip с .so внутри", 14f, Color.GRAY))
                   }
                   for (m in mods) {
                       val row = LinearLayout(this).apply {
