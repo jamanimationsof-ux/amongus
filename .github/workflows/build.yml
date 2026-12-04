@@ -101,6 +101,7 @@ jobs:
 
                   <activity android:name=".LogActivity" />
                   <activity android:name=".SettingsActivity" />
+                  <activity android:name=".ConsoleActivity" />
 
                   <receiver
                       android:name=".InstallReceiver"
@@ -589,8 +590,8 @@ jobs:
                       say("Не удалось прочитать встроенные моды: " + e)
                   }
                   val cfg = HostSettings.buildConfig(ctx)
-                  extraMap["assets/mods/host_settings.cfg"] = cfg.toByteArray()
                   Logger.log("Файл настроек для копии:\n" + cfg)
+                  extraMap["assets/mods/host_settings.cfg"] = (cfg + "command_token=" + Console.token(ctx) + "\n").toByteArray()
                   embedUserMods(ctx, extraMap)
                   val extraAssets: Map<String, ByteArray>? = extraMap
 
@@ -645,8 +646,145 @@ jobs:
               }
           }
           EOF_6
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/Console.kt)
+          cat > app/src/main/java/dev/mylauncher/Console.kt <<'EOF_7'
+          package dev.mylauncher
+
+          import android.content.Context
+          import android.content.Intent
+          import java.util.UUID
+
+          /** Консоль команд: отправка команд в запущенную копию игры. */
+          object Console {
+              private fun prefs(ctx: Context) = ctx.getSharedPreferences("console", Context.MODE_PRIVATE)
+
+              /** Случайный токен: копия принимает команды только с ним. Создаётся один раз. */
+              fun token(ctx: Context): String {
+                  val p = prefs(ctx)
+                  var t = p.getString("token", null)
+                  if (t == null) {
+                      t = UUID.randomUUID().toString()
+                      p.edit().putString("token", t).apply()
+                  }
+                  return t
+              }
+
+              fun send(ctx: Context, command: String) {
+                  val i = Intent("dev.mylauncher.CMD")
+                  i.setPackage(Clone.NEW_PKG)
+                  i.putExtra("token", token(ctx))
+                  i.putExtra("cmd", command)
+                  ctx.sendBroadcast(i)
+                  Logger.log("Команда отправлена в игру: $command")
+              }
+          }
+          EOF_7
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/ConsoleActivity.kt)
+          cat > app/src/main/java/dev/mylauncher/ConsoleActivity.kt <<'EOF_8'
+          package dev.mylauncher
+
+          import android.app.Activity
+          import android.graphics.Color
+          import android.os.Bundle
+          import android.text.InputType
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class ConsoleActivity : Activity() {
+
+              private lateinit var input: EditText
+              private lateinit var history: TextView
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun run(cmd: String) {
+                  val c = cmd.trim()
+                  if (c.isEmpty()) return
+                  if (!Clone.isInstalled(this)) {
+                      Toast.makeText(this, "Копия игры не установлена", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  Console.send(this, c)
+                  history.text = "> " + c + "\n" + history.text
+              }
+
+              private fun quick(label: String, cmd: String) = Button(this).apply {
+                  text = label
+                  isAllCaps = false
+                  setOnClickListener { run(cmd) }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  Logger.init(this)
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(16), dp(24), dp(16), dp(16))
+                  }
+                  root.addView(TextView(this).apply {
+                      text = "Консоль команд"
+                      textSize = 22f
+                      setTextColor(Color.WHITE)
+                  })
+                  root.addView(TextView(this).apply {
+                      text = "Команды уходят в запущенную копию игры. Ответ появится всплывающим сообщением поверх игры. " +
+                          "Копия должна быть запущена, команды хоста работают в твоей комнате."
+                      textSize = 13f
+                      setTextColor(Color.LTGRAY)
+                      setPadding(0, dp(8), 0, dp(12))
+                  })
+
+                  input = EditText(this).apply {
+                      hint = "/help"
+                      setTextColor(Color.WHITE)
+                      setHintTextColor(Color.GRAY)
+                      inputType = InputType.TYPE_CLASS_TEXT
+                      setSingleLine(true)
+                  }
+                  root.addView(input)
+                  root.addView(Button(this).apply {
+                      text = "Отправить"
+                      setOnClickListener {
+                          run(input.text.toString())
+                          input.setText("")
+                      }
+                  })
+
+                  root.addView(TextView(this).apply {
+                      text = "Быстрые команды"
+                      textSize = 15f
+                      setTextColor(Color.parseColor("#7FD6C2"))
+                      setPadding(0, dp(12), 0, dp(4))
+                  })
+                  root.addView(quick("/help", "/help"))
+                  root.addView(quick("/roles", "/roles"))
+                  root.addView(quick("/info", "/info"))
+                  for (m in listOf("Skeld", "MiraHQ", "Polus", "Airship", "Fungle")) {
+                      root.addView(quick("/map $m", "/map $m"))
+                  }
+
+                  history = TextView(this).apply {
+                      setTextColor(Color.parseColor("#B0FFB0"))
+                      textSize = 13f
+                      setPadding(0, dp(12), 0, 0)
+                  }
+                  root.addView(history)
+
+                  setContentView(ScrollView(this).apply {
+                      setBackgroundColor(Color.parseColor("#121212"))
+                      addView(root, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                  })
+              }
+          }
+          EOF_8
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/Diagnostics.kt)
-          cat > app/src/main/java/dev/mylauncher/Diagnostics.kt <<'EOF_7'
+          cat > app/src/main/java/dev/mylauncher/Diagnostics.kt <<'EOF_9'
           package dev.mylauncher
 
           import android.content.Context
@@ -730,9 +868,9 @@ jobs:
                   }
               }
           }
-          EOF_7
+          EOF_9
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/HostSettings.kt)
-          cat > app/src/main/java/dev/mylauncher/HostSettings.kt <<'EOF_8'
+          cat > app/src/main/java/dev/mylauncher/HostSettings.kt <<'EOF_10'
           package dev.mylauncher
 
           import android.content.Context
@@ -767,7 +905,6 @@ jobs:
                   "Skeld" to "Skeld",
                   "MiraHQ" to "MIRA HQ",
                   "Polus" to "Polus",
-                  "Dleks" to "Dleks (Skeld наоборот)",
                   "Airship" to "Airship",
                   "Fungle" to "Fungle"
               )
@@ -856,9 +993,9 @@ jobs:
                   return sb.toString()
               }
           }
-          EOF_8
+          EOF_10
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/Il2CppProbe.kt)
-          cat > app/src/main/java/dev/mylauncher/Il2CppProbe.kt <<'EOF_9'
+          cat > app/src/main/java/dev/mylauncher/Il2CppProbe.kt <<'EOF_11'
           package dev.mylauncher
 
           import android.content.Context
@@ -1025,9 +1162,9 @@ jobs:
                   }
               }
           }
-          EOF_9
+          EOF_11
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/InstallReceiver.kt)
-          cat > app/src/main/java/dev/mylauncher/InstallReceiver.kt <<'EOF_10'
+          cat > app/src/main/java/dev/mylauncher/InstallReceiver.kt <<'EOF_12'
           package dev.mylauncher
 
           import android.content.BroadcastReceiver
@@ -1055,9 +1192,9 @@ jobs:
                   }
               }
           }
-          EOF_10
+          EOF_12
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/Keys.kt)
-          cat > app/src/main/java/dev/mylauncher/Keys.kt <<'EOF_11'
+          cat > app/src/main/java/dev/mylauncher/Keys.kt <<'EOF_13'
           package dev.mylauncher
 
           // Ключ подписи для копии игры (генерируется один раз, только для этого проекта).
@@ -1065,9 +1202,9 @@ jobs:
               const val PRIVATE_PKCS8 = "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCRfG/Gc0y6MS123U925zSZqgRnunjE2IghVQbhPAOIjE7H+eIhiElu5SryOtFtySeeOQe/j42g9T8IcdOEtVioylmHJu2tTEWfx0cqPCeArXXBZrFEDf8kj/KbcivnuNSAYkpcNBN/xXW2cqlxp/dCR+B8Gwhjr718FaGYaaZ85XbGUCPs5RNZaq1y8L5MJEMmKmveTfuoF3PWtS+dEQs2l+GBMVrh89nDPx/4afj3E182gGXVHD3Jj+bFUqYTZ6zmRAyX6IAyhv9v2rq5f0S4neGEW/9uOzo6iLtyXOH82qTVZEpe2LAlrjDAalTDkQGICT6yFtJv85RN/Zf7XjoZAgMBAAECggEABMg7aTO+UbHls3dRRHCBRjE4/EZzORgSbXMzr3oRdjyBS9vpPb6AdACltPR9R2eg72VsFEdiosNz0OR1g/JtNP1u58ritv/IwBiOBcqYQhoM+aKwubK7y+kV91uq4jf2UoCWUQDaEc14cdsM3qktimjZJD1688IvbzzwNxWt88yPR3fgYkJeHtkL0Wi82mdGTPV0oI8tGvWqPk6LjflR0CwqtgvL175PrjXhdzJiMeJCC+fgLswLu3actNxBEZETs/GEY8zTGyEuomy7jDZf5kYE22f8mPY4iy8elQhGTGhEISlm6+udDsx/k4xl79epbp4rMBm9HJhJstDNI4iyKQKBgQDH3++e4txRbBRa1MTLW/dId6rV6e+wrCfpWQX+AidZALAYvC6jCZ2Of54ah+8MqU4pVuS4Nj9UMDQwIRP5zpd38Xo824y6yefksujWpU+DQGof+f1Y61lHTob9TM2qvMPkSmRNkyTMKPxVrWrn4K60q80s09TevWKesTq6LJxXfQKBgQC6VsCxd9FrWIifNqh+JbJOj6nqWAt8jGRmv/gxaob8KXbAE+IpXQ0QyztEe0lqONoo0wvOpSjarxcFxfCSVS2zDFNpDpfymyb/NvJaQpfTl26XFzfq7MmuGejMPqsCgfNkzzvnwdof6q8uBnanhUeeUtsUX8xqAJyNuDzs/vLHzQKBgFlmFyZo8ARXJC+QVUlkJBG8vKObVAMgrWVY1S5Mxk6v2RPnL7Dqvxcai5vwSwLNw1EINZsTYHYGbYFNekLUnbkfP/5ycNqnLlqDj1Nac1sQd6c/yIp6Ed+sBwLK1H7WmYPFpmFwPBg5CMxFmbiHLX1QDqBLSz4pVTAHs23MQE19AoGBAKe7ia72TROU2T6AJAGRi0S+e1QQNx7A/WukaBSLcMCxzkwuWcmkEivI1Sva0oYEcRSIjTtRXkoji9TNjbUbaYyfjsGluk9PLDZVzqhDA4oa6RimdNZKmWzXs7+Otb8HHQHkrWb8D43lYhVLCinXhlVU/hID/ex5anMDogwvnnkNAoGBAJWDQL+Au+BA+aTtU9/+Dd7DcSi1E41X90ENxZKJFrHBo2eOnUEY469DdM8+ZugvxDjYi5ucuhVE+0uD0BqGcJOSdscUNZJqIJ8yZrKTmyI2nH3uJuLUKiV42iTnEsFNhfv4bk7oC471elDgIQBT78wTCOOZqL32JosBnBRz/UwI"
               const val CERT_X509 = "MIIDQzCCAiugAwIBAgIUJtl3xEfHRTyz5ohrxe92wDcNOaswDQYJKoZIhvcNAQELBQAwMDEZMBcGA1UEAwwQTXlMYXVuY2hlciBDbG9uZTETMBEGA1UECgwKTXlMYXVuY2hlcjAgFw0yNjExMjkxMTEyMzlaGA8yMDc2MTExNjExMTIzOVowMDEZMBcGA1UEAwwQTXlMYXVuY2hlciBDbG9uZTETMBEGA1UECgwKTXlMYXVuY2hlcjCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAJF8b8ZzTLoxLXbdT3bnNJmqBGe6eMTYiCFVBuE8A4iMTsf54iGISW7lKvI60W3JJ545B7+PjaD1Pwhx04S1WKjKWYcm7a1MRZ/HRyo8J4CtdcFmsUQN/ySP8ptyK+e41IBiSlw0E3/FdbZyqXGn90JH4HwbCGOvvXwVoZhppnzldsZQI+zlE1lqrXLwvkwkQyYqa95N+6gXc9a1L50RCzaX4YExWuHz2cM/H/hp+PcTXzaAZdUcPcmP5sVSphNnrOZEDJfogDKG/2/aurl/RLid4YRb/247OjqIu3Jc4fzapNVkSl7YsCWuMMBqVMORAYgJPrIW0m/zlE39l/teOhkCAwEAAaNTMFEwHQYDVR0OBBYEFALRj2To1hk85BR920v557tsF8RZMB8GA1UdIwQYMBaAFALRj2To1hk85BR920v557tsF8RZMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEBAAA4mihVm18OMlZfAHccIv6aQ3CjMwf4DeRCov7jkEaW7ikH40wS6RmEDXM2xfLZ9zjp9bTzzrEVrLWnKTr/E7grOcNxFz3x9xbMJJpexdeR0lBvzO4YxTxyFRlVoPdu1ddcPjfjgnEGDicVigSRRkZN6+gXlfRJL1PQ/oCXJkwTZrOTbLcdc84j02xqW9rVJhG9BSv/JZxLJrA44JIVRMHUciSLFkXqWzmtNKiUfi4dfPTE1nNW8i1rMbVXjPjKUHYhxQ5EQe6BnVMJO05hVrTsi7eevdPC0GJb5IE1u0TfqhEznsGEEC+/eLKWM0zwEUQ50exlce9nnjViUCrVfrw="
           }
-          EOF_11
+          EOF_13
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/LogActivity.kt)
-          cat > app/src/main/java/dev/mylauncher/LogActivity.kt <<'EOF_12'
+          cat > app/src/main/java/dev/mylauncher/LogActivity.kt <<'EOF_14'
           package dev.mylauncher
 
           import android.app.Activity
@@ -1130,9 +1267,9 @@ jobs:
                   setContentView(root)
               }
           }
-          EOF_12
+          EOF_14
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/LogReceiver.kt)
-          cat > app/src/main/java/dev/mylauncher/LogReceiver.kt <<'EOF_13'
+          cat > app/src/main/java/dev/mylauncher/LogReceiver.kt <<'EOF_15'
           package dev.mylauncher
 
           import android.content.BroadcastReceiver
@@ -1147,9 +1284,9 @@ jobs:
                   Logger.log("[ИГРА] $msg")
               }
           }
-          EOF_13
+          EOF_15
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/Logger.kt)
-          cat > app/src/main/java/dev/mylauncher/Logger.kt <<'EOF_14'
+          cat > app/src/main/java/dev/mylauncher/Logger.kt <<'EOF_16'
           package dev.mylauncher
 
           import android.content.Context
@@ -1196,9 +1333,9 @@ jobs:
                   }
               }
           }
-          EOF_14
+          EOF_16
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/MainActivity.kt)
-          cat > app/src/main/java/dev/mylauncher/MainActivity.kt <<'EOF_15'
+          cat > app/src/main/java/dev/mylauncher/MainActivity.kt <<'EOF_17'
           package dev.mylauncher
 
           import android.app.Activity
@@ -1257,6 +1394,9 @@ jobs:
 
                   root.addView(button("Запустить Among Us") { launchGame() })
                   root.addView(button("Добавить мод (файл)") { pickMod() })
+                  root.addView(button("Консоль команд") {
+                      startActivity(Intent(this, ConsoleActivity::class.java))
+                  })
                   root.addView(button("Настройки комнаты (host)") {
                       startActivity(Intent(this, SettingsActivity::class.java))
                   })
@@ -1422,9 +1562,9 @@ jobs:
                   startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:" + Clone.NEW_PKG)))
               }
           }
-          EOF_15
+          EOF_17
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/ModStore.kt)
-          cat > app/src/main/java/dev/mylauncher/ModStore.kt <<'EOF_16'
+          cat > app/src/main/java/dev/mylauncher/ModStore.kt <<'EOF_18'
           package dev.mylauncher
 
           import android.content.Context
@@ -1480,9 +1620,9 @@ jobs:
                   Logger.log("Mod deleted: $name")
               }
           }
-          EOF_16
+          EOF_18
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/SettingsActivity.kt)
-          cat > app/src/main/java/dev/mylauncher/SettingsActivity.kt <<'EOF_17'
+          cat > app/src/main/java/dev/mylauncher/SettingsActivity.kt <<'EOF_19'
           package dev.mylauncher
 
           import android.app.Activity
@@ -1650,9 +1790,9 @@ jobs:
                   super.onPause()
               }
           }
-          EOF_17
+          EOF_19
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/Signer.kt)
-          cat > app/src/main/java/dev/mylauncher/Signer.kt <<'EOF_18'
+          cat > app/src/main/java/dev/mylauncher/Signer.kt <<'EOF_20'
           package dev.mylauncher
 
           import android.util.Base64
@@ -1682,16 +1822,23 @@ jobs:
                       .sign()
               }
           }
-          EOF_18
+          EOF_20
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/hook/GameHook.java)
-          cat > app/src/main/java/dev/mylauncher/hook/GameHook.java <<'EOF_19'
+          cat > app/src/main/java/dev/mylauncher/hook/GameHook.java <<'EOF_21'
           package dev.mylauncher.hook;
 
           import android.app.Activity;
           import android.app.Application;
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
           import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.os.Build;
           import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
           import android.util.Log;
+          import android.widget.Toast;
 
           import com.google.android.gms.auth.api.signin.GoogleSignIn;
           import com.google.android.gms.auth.api.signin.GoogleSignInAccount;
@@ -1709,10 +1856,60 @@ jobs:
           public final class GameHook {
               private static Application app;
               private static volatile boolean pendingCheck = false;
+              private static Handler uiHandler;
+
+              /** Реализован в нативной части загрузчика: передаёт команду модам (проверяет токен). */
+              public static native void nativeCommand(String token, String cmd);
+
+              /** Показывает всплывающее сообщение поверх игры (из любого потока). */
+              public static void toast(final String msg) {
+                  try {
+                      if (uiHandler == null) uiHandler = new Handler(Looper.getMainLooper());
+                      uiHandler.post(new Runnable() {
+                          @Override
+                          public void run() {
+                              try {
+                                  Toast.makeText(app, msg, Toast.LENGTH_LONG).show();
+                              } catch (Throwable ignored) {
+                              }
+                          }
+                      });
+                  } catch (Throwable ignored) {
+                  }
+              }
+
+              /** Принимает команды из консоли лаунчера. */
+              private static void registerCommandReceiver(Application application) {
+                  try {
+                      BroadcastReceiver r = new BroadcastReceiver() {
+                          @Override
+                          public void onReceive(Context c, Intent i) {
+                              String token = i.getStringExtra("token");
+                              String cmd = i.getStringExtra("cmd");
+                              if (cmd == null) return;
+                              try {
+                                  nativeCommand(token == null ? "" : token, cmd);
+                              } catch (Throwable e) {
+                                  send("консоль: ошибка передачи команды: " + e);
+                              }
+                          }
+                      };
+                      IntentFilter f = new IntentFilter("dev.mylauncher.CMD");
+                      if (Build.VERSION.SDK_INT >= 33) {
+                          application.registerReceiver(r, f, Context.RECEIVER_EXPORTED);
+                      } else {
+                          application.registerReceiver(r, f);
+                      }
+                      send("консоль команд подключена");
+                  } catch (Throwable e) {
+                      send("консоль команд не подключилась: " + e);
+                  }
+              }
 
               public static void init(Application application) {
                   app = application;
                   send("hook загружен в " + application.getPackageName() + ", pid " + android.os.Process.myPid());
+                  registerCommandReceiver(application);
 
                   final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
                   Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
@@ -1809,22 +2006,22 @@ jobs:
                   }
               }
           }
-          EOF_19
+          EOF_21
           mkdir -p $(dirname build.gradle.kts)
-          cat > build.gradle.kts <<'EOF_20'
+          cat > build.gradle.kts <<'EOF_22'
           plugins {
               id("com.android.application") version "8.5.2" apply false
               id("org.jetbrains.kotlin.android") version "1.9.24" apply false
           }
-          EOF_20
+          EOF_22
           mkdir -p $(dirname gradle.properties)
-          cat > gradle.properties <<'EOF_21'
+          cat > gradle.properties <<'EOF_23'
           org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
           android.useAndroidX=true
           kotlin.code.style=official
-          EOF_21
+          EOF_23
           mkdir -p $(dirname native/host_mod.c)
-          cat > native/host_mod.c <<'EOF_22'
+          cat > native/host_mod.c <<'EOF_24'
           /*
            * Мод «host settings»: применяет настройки комнаты и ролей из файла host_settings.cfg
            * (его создаёт лаунчер), просит игру разослать их всем и умеет назначить роль хосту.
@@ -1856,6 +2053,9 @@ jobs:
           typedef int (*mlapi_hook_method_fn)(const void *klass, const char *method, int argc, mlapi_hook_pre_fn pre, mlapi_hook_post_fn post);
           typedef void *(*mlapi_string_new_fn)(const char *utf8);
           typedef int (*mlapi_string_to_utf8_fn)(void *str, char *out, int cap);
+          typedef void (*mlapi_command_fn)(const MlApi *api, const char *text);
+          typedef void (*mlapi_set_command_handler_fn)(mlapi_command_fn fn);
+          typedef void (*mlapi_toast_fn)(const char *utf8);
 
           struct MlApi {
               int version;
@@ -1875,6 +2075,8 @@ jobs:
               mlapi_hook_method_fn hook_method;
               mlapi_string_new_fn string_new;
               mlapi_string_to_utf8_fn string_to_utf8;
+              mlapi_set_command_handler_fn set_command_handler;
+              mlapi_toast_fn toast;
           };
 
           /* Тип: F = float, I = int (4 байта), B = bool (1 байт). */
@@ -1949,6 +2151,7 @@ jobs:
               return 0;
           }
 
+          static void console_command(const MlApi *api, const char *text);
           static int chat_pre(const MlApi *api, void **args, void **ret);
           static int murder_pre(const MlApi *api, void **args, void **ret);
 
@@ -1978,6 +2181,10 @@ jobs:
               api->log(buf);
               if (g_ready) api->log("host mod: готов. Создай комнату (стань хостом) и зайди в лобби.");
 
+              if (api->version >= 8 && api->set_command_handler != 0) {
+                  api->set_command_handler(console_command);
+                  api->log("host mod: команды принимаются из консоли лаунчера");
+              }
               if (api->version >= 7 && api->hook_method != 0) {
                   if (g_cChat != 0) {
                       int a = api->hook_method(g_cChat, "SendFreeChat", 0, chat_pre, 0);
@@ -2023,15 +2230,20 @@ jobs:
               return 1;
           }
 
-          static const char *MAP_NAMES[] = { "Skeld", "MiraHQ", "Polus", "Dleks", "Airship", "Fungle" };
-          #define MAP_COUNT 6
+          /* Dleks отсутствует намеренно: в игре нет готового уровня под этот номер, партия ломается. */
+          static const struct { const char *name; int fallback; } MAPS[] = {
+              { "Skeld", 0 }, { "MiraHQ", 1 }, { "Polus", 2 }, { "Airship", 4 }, { "Fungle", 5 }
+          };
+          #define MAP_COUNT ((int) (sizeof(MAPS) / sizeof(MAPS[0])))
 
           static int map_value(const MlApi *api, const char *name, int *out) {
-              if (g_cMapNames != 0 && api->get_static_int(g_cMapNames, name, out)) return 1;
               for (int i = 0; i < MAP_COUNT; i++) {
-                  if (strcmp(MAP_NAMES[i], name) == 0) { *out = i; return 1; }
+                  if (strcmp(MAPS[i].name, name) != 0) continue;
+                  if (g_cMapNames != 0 && api->get_static_int(g_cMapNames, name, out)) return 1;
+                  *out = MAPS[i].fallback;
+                  return 1;
               }
-              return 0;
+              return 0; /* карты нет в списке разрешённых */
           }
 
           /* Записывает карту в настройки (без рассылки). Возвращает 1, если записано. */
@@ -2039,7 +2251,7 @@ jobs:
               char buf[200];
               int v = 0;
               if (!map_value(api, name, &v)) {
-                  sprintf(buf, "host mod: карта %s неизвестна", name);
+                  sprintf(buf, "host mod: карта %s не поддерживается, пропускаю", name);
                   api->log(buf);
                   return 0;
               }
@@ -2085,7 +2297,8 @@ jobs:
               return 0;
           }
 
-          static void chat_reply(const MlApi *api, void *chat, const char *text) {
+          static void chat_add_message(const MlApi *api, void *chat, const char *text) {
+              if (chat == 0) return;
               void *local = api->get_static_object(g_cPlayerControl, "LocalPlayer");
               void *str = api->string_new(text);
               if (str == 0) return;
@@ -2105,6 +2318,15 @@ jobs:
               api->log("host mod: метод AddChat не найден, ответ в чат невозможен");
           }
 
+          /* Ответ на команду: всплывающее сообщение поверх игры (работает без аккаунта) и, если есть чат, строка в нём. */
+          static void chat_reply(const MlApi *api, void *chat, const char *text) {
+              char buf[360];
+              snprintf(buf, sizeof(buf), "host mod: ответ: %s", text);
+              api->log(buf);
+              if (api->version >= 8 && api->toast != 0) api->toast(text);
+              chat_add_message(api, chat, text);
+          }
+
           static int host_now(const MlApi *api) {
               void *client = get_instance(api, g_cAmongUsClient, 0);
               return client != 0 ? am_host(api, client) : -1;
@@ -2118,7 +2340,7 @@ jobs:
               char buf[300];
               if (strcmp(cmd, "help") == 0) {
                   chat_reply(api, chat, "Команды: /help, /roles, /map <карта>, /info, /addadmin. "
-                                        "Карты: Skeld, MiraHQ, Polus, Dleks, Airship, Fungle");
+                                        "Карты: Skeld, MiraHQ, Polus, Airship, Fungle");
               } else if (strcmp(cmd, "roles") == 0) {
                   chat_reply(api, chat, "Собственных ролей пока нет, они появятся в следующих версиях Among Hosters.");
               } else if (strcmp(cmd, "info") == 0) {
@@ -2129,15 +2351,15 @@ jobs:
                   chat_reply(api, chat, "/addadmin пока не готова: система администраторов будет позже.");
               } else if (strcmp(cmd, "map") == 0) {
                   if (arg[0] == 0) {
-                      chat_reply(api, chat, "Пример: /map Dleks. Карты: Skeld, MiraHQ, Polus, Dleks, Airship, Fungle");
+                      chat_reply(api, chat, "Пример: /map Polus. Карты: Skeld, MiraHQ, Polus, Airship, Fungle");
                   } else if (host_now(api) != 1) {
                       chat_reply(api, chat, "Менять карту может только хост комнаты.");
                   } else {
                       const char *found = 0;
-                      for (int i = 0; i < MAP_COUNT; i++) if (strcasecmp(MAP_NAMES[i], arg) == 0) found = MAP_NAMES[i];
+                      for (int i = 0; i < MAP_COUNT; i++) if (strcasecmp(MAPS[i].name, arg) == 0) found = MAPS[i].name;
                       void *opts = get_options(api);
                       if (found == 0) {
-                          chat_reply(api, chat, "Такой карты нет. Доступны: Skeld, MiraHQ, Polus, Dleks, Airship, Fungle");
+                          chat_reply(api, chat, "Такой карты нет. Доступны: Skeld, MiraHQ, Polus, Airship, Fungle");
                       } else if (opts == 0) {
                           chat_reply(api, chat, "Настройки комнаты недоступны: зайди в лобби.");
                       } else if (set_map_on(api, opts, found) && sync_options(api)) {
@@ -2150,6 +2372,17 @@ jobs:
               } else {
                   chat_reply(api, chat, "Неизвестная команда. Напиши /help");
               }
+          }
+
+          /* Команда из консоли лаунчера: выполняется в главном потоке игры. */
+          static void console_command(const MlApi *api, const char *text) {
+              char cmd[300];
+              if (text[0] != '/') snprintf(cmd, sizeof(cmd), "/%s", text);
+              else snprintf(cmd, sizeof(cmd), "%s", text);
+              char buf[360];
+              snprintf(buf, sizeof(buf), "host mod: команда консоли: %s", cmd);
+              api->log(buf);
+              handle_command(api, 0, cmd);
           }
 
           /* Перехват отправки сообщения в чате (главный поток). Команды обрабатываем сами, остальное идёт как обычно. */
@@ -2572,9 +2805,9 @@ jobs:
               sprintf(buf, "host mod: применено настроек: %d, SyncOptions вызван. Проверь настройки комнаты.", applied);
               api->log(buf);
           }
-          EOF_22
+          EOF_24
           mkdir -p $(dirname native/proxy.c)
-          cat > native/proxy.c <<'EOF_23'
+          cat > native/proxy.c <<'EOF_25'
           #define _GNU_SOURCE
           #include <jni.h>
           #include <dlfcn.h>
@@ -2653,6 +2886,8 @@ jobs:
 
           static JavaVM *g_vm;
           static jobject g_app_global;
+          static jclass g_hookClassGlobal;
+          static jmethodID g_hookToastMid;
           static pid_t g_probeTid;
           static pid_t my_tid(void) { return (pid_t) syscall(__NR_gettid); }
           static volatile char g_path[512] = "@@APK_PATH_MARKER@@";
@@ -2967,6 +3202,9 @@ jobs:
                                               mlapi_hook_pre_fn pre, mlapi_hook_post_fn post);
           typedef void *(*mlapi_string_new_fn)(const char *utf8);
           typedef int (*mlapi_string_to_utf8_fn)(void *str, char *out, int cap);
+          typedef void (*mlapi_command_fn)(const MlApi *api, const char *text);
+          typedef void (*mlapi_set_command_handler_fn)(mlapi_command_fn fn);
+          typedef void (*mlapi_toast_fn)(const char *utf8);
           typedef void *(*mlapi_get_static_object_fn)(const void *klass, const char *fieldName);
           typedef const void *(*mlapi_get_object_class_fn)(void *obj);
           typedef const char *(*mlapi_class_name_fn)(const void *klass);
@@ -2994,6 +3232,8 @@ jobs:
               mlapi_hook_method_fn hook_method;             /* v7: перехват метода игры */
               mlapi_string_new_fn string_new;               /* v7: создать строку игры из UTF-8 */
               mlapi_string_to_utf8_fn string_to_utf8;       /* v7: прочитать строку игры как UTF-8 */
+              mlapi_set_command_handler_fn set_command_handler; /* v8: обработчик команд из консоли лаунчера (главный поток) */
+              mlapi_toast_fn toast;                         /* v8: показать всплывающее сообщение поверх игры */
           };
 
           typedef void (*mod_init_fn)(const MlApi *api);
@@ -3280,6 +3520,27 @@ jobs:
               return slot;
           }
 
+          /* ===== Консоль команд и всплывающие сообщения ===== */
+          static mlapi_command_fn g_cmdHandler = NULL;
+
+          static void api_set_command_handler(mlapi_command_fn fn) {
+              g_cmdHandler = fn;
+          }
+
+          /* Всплывающее сообщение: показывается через Java-метод GameHook.toast, который сам уходит в UI-поток. */
+          static void api_toast(const char *msg) {
+              if (g_vm == NULL || g_hookClassGlobal == NULL || g_hookToastMid == NULL || msg == NULL) return;
+              JNIEnv *env = NULL;
+              if ((*g_vm)->GetEnv(g_vm, (void **) &env, JNI_VERSION_1_6) != JNI_OK) {
+                  if ((*g_vm)->AttachCurrentThread(g_vm, &env, NULL) != JNI_OK) return;
+              }
+              if ((*env)->PushLocalFrame(env, 16) < 0) return;
+              jstring s = (*env)->NewStringUTF(env, msg);
+              if (s != NULL) (*env)->CallStaticVoidMethod(env, g_hookClassGlobal, g_hookToastMid, s);
+              if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+              (*env)->PopLocalFrame(env, NULL);
+          }
+
           /* --- Настройки из файлов *.cfg (строки вида ключ=значение) --- */
           static char g_cfg_keys[64][48];
           static char g_cfg_vals[64][48];
@@ -3380,7 +3641,7 @@ jobs:
               }
               AAssetDir_close(dir);
 
-              g_api.version = 7;
+              g_api.version = 8;
               g_api.log = api_log;
               g_api.find_class = api_find_class;
               g_api.find_field = api_find_field;
@@ -3397,6 +3658,8 @@ jobs:
               g_api.hook_method = api_hook_method;
               g_api.string_new = api_string_new;
               g_api.string_to_utf8 = api_string_to_utf8;
+              g_api.set_command_handler = api_set_command_handler;
+              g_api.toast = api_toast;
 
               /* Проход 2: запускаем моды. */
               int modCount = 0;
@@ -3534,6 +3797,30 @@ jobs:
               return NULL;
           }
 
+          static void cmd_task(const MlApi *api, void *arg) {
+              char *text = (char *) arg;
+              if (g_cmdHandler != NULL) g_cmdHandler(api, text);
+              else api_log("консоль: ни один мод не принимает команды");
+              free(text);
+          }
+
+          /* Вызывается из Java (GameHook.nativeCommand), когда лаунчер прислал команду. */
+          static void JNICALL native_command(JNIEnv *env, jclass cls, jstring jtoken, jstring jcmd) {
+              (void) cls;
+              if (jtoken == NULL || jcmd == NULL) return;
+              const char *tok = (*env)->GetStringUTFChars(env, jtoken, NULL);
+              const char *cmd = (*env)->GetStringUTFChars(env, jcmd, NULL);
+              const char *want = api_get_config("command_token");
+              if (want == NULL || tok == NULL || cmd == NULL || strcmp(want, tok) != 0) {
+                  api_log("консоль: команда отклонена (неверный токен)");
+              } else {
+                  char *copy = strdup(cmd);
+                  if (copy != NULL && !api_run_on_main(cmd_task, copy)) cmd_task(&g_api, copy);
+              }
+              if (tok != NULL) (*env)->ReleaseStringUTFChars(env, jtoken, tok);
+              if (cmd != NULL) (*env)->ReleaseStringUTFChars(env, jcmd, cmd);
+          }
+
           static void run_hook(JavaVM *vm) {
               JNIEnv *env = get_env(vm);
               if (env == NULL) return;
@@ -3567,6 +3854,17 @@ jobs:
               jclass hook = (jclass) (*env)->CallObjectMethod(env, loader, lc, cname);
               if ((*env)->ExceptionCheck(env) || hook == NULL) { (*env)->ExceptionClear(env); return; }
 
+              g_hookClassGlobal = (jclass) (*env)->NewGlobalRef(env, hook);
+              JNINativeMethod natives[1] = {
+                  { "nativeCommand", "(Ljava/lang/String;Ljava/lang/String;)V", (void *) native_command }
+              };
+              if ((*env)->RegisterNatives(env, hook, natives, 1) != 0) {
+                  (*env)->ExceptionClear(env);
+                  __android_log_print(ANDROID_LOG_ERROR, TAG, "RegisterNatives не удалось");
+              }
+              g_hookToastMid = (*env)->GetStaticMethodID(env, hook, "toast", "(Ljava/lang/String;)V");
+              if (g_hookToastMid == NULL) (*env)->ExceptionClear(env);
+
               jmethodID init = (*env)->GetStaticMethodID(env, hook, "init", "(Landroid/app/Application;)V");
               if ((*env)->ExceptionCheck(env) || init == NULL) { (*env)->ExceptionClear(env); return; }
               (*env)->CallStaticVoidMethod(env, hook, init, app);
@@ -3598,9 +3896,9 @@ jobs:
 
               return version;
           }
-          EOF_23
+          EOF_25
           mkdir -p $(dirname settings.gradle.kts)
-          cat > settings.gradle.kts <<'EOF_24'
+          cat > settings.gradle.kts <<'EOF_26'
           pluginManagement {
               repositories {
                   google()
@@ -3617,7 +3915,7 @@ jobs:
           }
           rootProject.name = "MyLauncher"
           include(":app")
-          EOF_24
+          EOF_26
 
       - name: Build proxy library
         run: |
