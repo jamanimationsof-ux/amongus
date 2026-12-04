@@ -1,5 +1,5 @@
 /*
- * mylauncher_mod.h — интерфейс модов для Among Hosters (API версии 6).
+ * mylauncher_mod.h — интерфейс модов для Among Hosters (API версии 7).
  *
  * Мод — это одна библиотека .so на C. Положи этот файл рядом с исходником мода
  * (в папку mods/ репозитория) и подключи: #include "mylauncher_mod.h"
@@ -22,6 +22,11 @@
 typedef struct MlApi MlApi;
 typedef void (*ml_task_fn)(const MlApi *api, void *arg);
 typedef int (*ml_run_on_main_fn)(ml_task_fn fn, void *arg);
+typedef int (*ml_hook_pre_fn)(const MlApi *api, void **args, void **ret);
+typedef void (*ml_hook_post_fn)(const MlApi *api, void **args, void **ret);
+typedef int (*ml_hook_method_fn)(const void *klass, const char *method, int argc, ml_hook_pre_fn pre, ml_hook_post_fn post);
+typedef void *(*ml_string_new_fn)(const char *utf8);
+typedef int (*ml_string_to_utf8_fn)(void *str, char *out, int cap);
 typedef void (*ml_log_fn)(const char *msg);
 typedef const void *(*ml_find_class_fn)(const char *ns, const char *name);
 typedef const void *(*ml_find_field_fn)(const void *klass, const char *name);
@@ -37,7 +42,7 @@ typedef int (*ml_get_static_int_fn)(const void *klass, const char *field_name, i
 
 /* Поля идут в таком порядке всегда: новые добавляются только в конец. Проверяй api->version. */
 struct MlApi {
-    int version;                              /* сейчас 6 */
+    int version;                              /* сейчас 7 */
     ml_log_fn log;                            /* записать строку в лог лаунчера */
     ml_find_class_fn find_class;              /* класс по пространству имён и имени; ns = "" для глобальных, ns = NULL для поиска по одному имени */
     ml_find_field_fn find_field;              /* поле класса по имени (ищет и в родителях) или NULL */
@@ -51,6 +56,9 @@ struct MlApi {
     ml_get_config_fn get_config;              /* значение «ключ=значение» из файлов .cfg, или NULL */
     ml_get_static_int_fn get_static_int;      /* числовое статическое поле, в том числе значение enum; возвращает 1 если найдено */
     ml_run_on_main_fn run_on_main;            /* v6: выполнить функцию fn(api, arg) в ГЛАВНОМ потоке игры при ближайшем кадре; 1 = принято, 0 = недоступно */
+    ml_hook_method_fn hook_method;            /* v7: перехват метода игры; возвращает номер перехвата или -1 */
+    ml_string_new_fn string_new;              /* v7: создать строку игры из UTF-8 */
+    ml_string_to_utf8_fn string_to_utf8;      /* v7: прочитать строку игры (аргумент метода, поле) как UTF-8 */
 };
 
 /*
@@ -59,6 +67,18 @@ struct MlApi {
  * Необязательные (регулярные вызовы):
  *   ML_EXPORT void mylauncher_mod_tick(const MlApi *api) { ... }       // фоновый поток, ~10 раз в секунду
  *   ML_EXPORT void mylauncher_mod_main_tick(const MlApi *api) { ... }  // главный поток, каждый кадр
+ *
+ * Перехват метода (v7):
+ *   int pre(const MlApi *api, void **args, void **ret)  — вызывается ПЕРЕД оригиналом.
+ *       args[0] — this (для статических методов — первый аргумент), дальше аргументы по порядку.
+ *       Верни 1, чтобы НЕ вызывать оригинал (тогда в *ret положи результат), или 0, чтобы выполнить его.
+ *       Можно менять args[...]: оригинал получит изменённые значения.
+ *   void post(const MlApi *api, void **args, void **ret) — вызывается ПОСЛЕ оригинала, можно изменить *ret.
+ *   Ограничения: до 6 аргументов, только целые числа, указатели, bool и enum. Методы с дробными (float)
+ *   аргументами или результатом перехватывать нельзя. Метод должен вызываться только из главного потока
+ *   игры (так устроено почти всё: Update, RPC, чат, убийства). Всего доступно 16 перехватов на все моды.
+ *   Не вызывай сам перехваченный метод из pre/post: оригинал уже обработан загрузчиком.
+ *   Пример: api->hook_method(api->find_class("", "PlayerControl"), "CheckMurder", 1, my_pre, 0);
  *
  * Памятка по данным игры (IL2CPP):
  *  - field_offset возвращает смещение от НАЧАЛА объекта (заголовок уже учтён):
