@@ -763,8 +763,18 @@ jobs:
                   "Viper" to "Viper"
               )
 
+              private val mapChoices = listOf(
+                  "Skeld" to "Skeld",
+                  "MiraHQ" to "MIRA HQ",
+                  "Polus" to "Polus",
+                  "Dleks" to "Dleks (Skeld наоборот)",
+                  "Airship" to "Airship",
+                  "Fungle" to "Fungle"
+              )
+
               val items = listOf(
                   Item("_h1", "Настройки комнаты", 'H', ""),
+                  Item("MapName", "Карта", 'S', "Skeld", mapChoices),
                   Item("PlayerSpeedMod", "Скорость игроков (×)", 'F', "1.0"),
                   Item("CrewLightMod", "Обзор команды (×)", 'F', "1.0"),
                   Item("ImpostorLightMod", "Обзор предателей (×)", 'F', "1.5"),
@@ -1823,6 +1833,7 @@ jobs:
           #include <stdio.h>
           #include <stdlib.h>
           #include <string.h>
+          #include <strings.h>
 
           typedef void (*mlapi_log_fn)(const char *msg);
           typedef const void *(*mlapi_find_class_fn)(const char *ns, const char *name);
@@ -1840,6 +1851,11 @@ jobs:
           typedef struct MlApi MlApi;
           typedef void (*mlapi_task_fn)(const MlApi *api, void *arg);
           typedef int (*mlapi_run_on_main_fn)(mlapi_task_fn fn, void *arg);
+          typedef int (*mlapi_hook_pre_fn)(const MlApi *api, void **args, void **ret);
+          typedef void (*mlapi_hook_post_fn)(const MlApi *api, void **args, void **ret);
+          typedef int (*mlapi_hook_method_fn)(const void *klass, const char *method, int argc, mlapi_hook_pre_fn pre, mlapi_hook_post_fn post);
+          typedef void *(*mlapi_string_new_fn)(const char *utf8);
+          typedef int (*mlapi_string_to_utf8_fn)(void *str, char *out, int cap);
 
           struct MlApi {
               int version;
@@ -1856,6 +1872,9 @@ jobs:
               mlapi_get_config_fn get_config;
               mlapi_get_static_int_fn get_static_int;
               mlapi_run_on_main_fn run_on_main;
+              mlapi_hook_method_fn hook_method;
+              mlapi_string_new_fn string_new;
+              mlapi_string_to_utf8_fn string_to_utf8;
           };
 
           /* Тип: F = float, I = int (4 байта), B = bool (1 байт). */
@@ -1876,6 +1895,9 @@ jobs:
 
           static const void *g_cGameOptionsManager, *g_cGameManager, *g_cAmongUsClient;
           static const void *g_cPlayerControl, *g_cShipStatus, *g_cRoleTypes, *g_cGameStartManager;
+          static const void *g_cChat, *g_cTextBox, *g_cMapNames;
+          static int g_chatDumped = 0;
+          static int g_chatReadFailLogged = 0;
           static int g_ready = 0;
           static int g_notHostLogged = 0;
           static int g_foundLogged = 0;
@@ -1927,6 +1949,9 @@ jobs:
               return 0;
           }
 
+          static int chat_pre(const MlApi *api, void **args, void **ret);
+          static int murder_pre(const MlApi *api, void **args, void **ret);
+
           __attribute__((visibility("default")))
           void mylauncher_mod_init(const MlApi *api) {
               api->log("host mod: старт");
@@ -1941,6 +1966,9 @@ jobs:
               g_cShipStatus = api->find_class("", "ShipStatus");
               g_cGameStartManager = api->find_class("", "GameStartManager");
               g_cRoleTypes = api->find_class(0, "RoleTypes");
+              g_cChat = api->find_class(0, "ChatController");
+              g_cTextBox = api->find_class(0, "TextBoxTMP");
+              g_cMapNames = api->find_class(0, "MapNames");
               g_ready = (g_cGameOptionsManager && g_cGameManager && g_cAmongUsClient && g_cPlayerControl);
 
               char buf[240];
@@ -1949,6 +1977,20 @@ jobs:
                       g_cGameStartManager ? "да" : "НЕТ", g_cRoleTypes ? "да" : "НЕТ");
               api->log(buf);
               if (g_ready) api->log("host mod: готов. Создай комнату (стань хостом) и зайди в лобби.");
+
+              if (api->version >= 7 && api->hook_method != 0) {
+                  if (g_cChat != 0) {
+                      int a = api->hook_method(g_cChat, "SendFreeChat", 0, chat_pre, 0);
+                      int b = api->hook_method(g_cChat, "SendChat", 0, chat_pre, 0);
+                      sprintf(buf, "host mod: перехват чата: SendFreeChat=%d, SendChat=%d (-1 значит нет такого метода)", a, b);
+                      api->log(buf);
+                  } else {
+                      api->log("host mod: класс ChatController не найден, команд не будет");
+                  }
+                  if (g_cPlayerControl != 0) api->hook_method(g_cPlayerControl, "CheckMurder", 1, murder_pre, 0);
+              } else {
+                  api->log("host mod: API ниже 7, команды чата недоступны");
+              }
           }
 
           static int am_host(const MlApi *api, void *client) {
@@ -1957,6 +1999,203 @@ jobs:
               void *boxed = api->invoke(m, client, 0);
               if (boxed == 0) return -1;
               return *(unsigned char *) ((char *) boxed + 16) ? 1 : 0;
+          }
+
+          static void *get_options(const MlApi *api) {
+              void *manager = get_instance(api, g_cGameOptionsManager, 0);
+              if (manager == 0) return 0;
+              const void *f = api->find_field(g_cGameOptionsManager, "currentNormalGameOptions");
+              return f != 0 ? read_ptr(manager, api->field_offset(f)) : 0;
+          }
+
+          /* Просит игру разослать настройки всем игрокам. */
+          static int sync_options(const MlApi *api) {
+              void *gm = get_instance(api, g_cGameManager, 0);
+              if (gm == 0) return 0;
+              const void *fLogic = api->find_field(g_cGameManager, "<LogicOptions>k__BackingField");
+              if (fLogic == 0) fLogic = api->find_field(g_cGameManager, "LogicOptions");
+              if (fLogic == 0) return 0;
+              void *logic = read_ptr(gm, api->field_offset(fLogic));
+              if (logic == 0) return 0;
+              const void *sync = api->find_method(api->get_object_class(logic), "SyncOptions", 0);
+              if (sync == 0) return 0;
+              api->invoke(sync, logic, 0);
+              return 1;
+          }
+
+          static const char *MAP_NAMES[] = { "Skeld", "MiraHQ", "Polus", "Dleks", "Airship", "Fungle" };
+          #define MAP_COUNT 6
+
+          static int map_value(const MlApi *api, const char *name, int *out) {
+              if (g_cMapNames != 0 && api->get_static_int(g_cMapNames, name, out)) return 1;
+              for (int i = 0; i < MAP_COUNT; i++) {
+                  if (strcmp(MAP_NAMES[i], name) == 0) { *out = i; return 1; }
+              }
+              return 0;
+          }
+
+          /* Записывает карту в настройки (без рассылки). Возвращает 1, если записано. */
+          static int set_map_on(const MlApi *api, void *opts, const char *name) {
+              char buf[200];
+              int v = 0;
+              if (!map_value(api, name, &v)) {
+                  sprintf(buf, "host mod: карта %s неизвестна", name);
+                  api->log(buf);
+                  return 0;
+              }
+              const void *optsClass = api->get_object_class(opts);
+              const void *f = api->find_field(optsClass, "<MapId>k__BackingField");
+              if (f == 0) f = api->find_field(optsClass, "MapId");
+              if (f == 0) { api->log("host mod: поле MapId не найдено"); return 0; }
+              unsigned char *p = (unsigned char *) opts + api->field_offset(f);
+              sprintf(buf, "host mod: карта: было %d, стало %d (%s)", *p, v, name);
+              api->log(buf);
+              *p = (unsigned char) v;
+              return 1;
+          }
+
+          /* ---------- Чат: команды ---------- */
+          static int is_string_obj(const MlApi *api, void *obj) {
+              if (obj == 0) return 0;
+              const char *n = api->class_name(api->get_object_class(obj));
+              return n != 0 && strcmp(n, "String") == 0;
+          }
+
+          /* Читает то, что игрок набрал в поле чата. Возвращает 1 при успехе; tbOut получает объект поля ввода. */
+          static int read_chat_text(const MlApi *api, void *chat, char *out, int cap, void **tbOut) {
+              out[0] = 0;
+              const void *fField = api->find_field(g_cChat, "freeChatField");
+              if (fField == 0) return 0;
+              void *tb = read_ptr(chat, api->field_offset(fField));
+              if (tb == 0) return 0;
+              *tbOut = tb;
+              const void *tbClass = api->get_object_class(tb);
+              const void *getter = api->find_method(tbClass, "get_text", 0);
+              if (getter != 0) {
+                  void *str = api->invoke(getter, tb, 0);
+                  if (is_string_obj(api, str)) { api->string_to_utf8(str, out, cap); return 1; }
+              }
+              const char *names[] = { "text", "<text>k__BackingField", "outputText" };
+              for (int i = 0; i < 3; i++) {
+                  const void *f = api->find_field(tbClass, names[i]);
+                  if (f == 0) continue;
+                  void *str = read_ptr(tb, api->field_offset(f));
+                  if (is_string_obj(api, str)) { api->string_to_utf8(str, out, cap); return 1; }
+              }
+              return 0;
+          }
+
+          static void chat_reply(const MlApi *api, void *chat, const char *text) {
+              void *local = api->get_static_object(g_cPlayerControl, "LocalPlayer");
+              void *str = api->string_new(text);
+              if (str == 0) return;
+              unsigned char censor = 0;
+              const void *add = api->find_method(g_cChat, "AddChat", 3);
+              if (add != 0) {
+                  void *args[3] = { local, str, &censor };
+                  api->invoke(add, chat, args);
+                  return;
+              }
+              add = api->find_method(g_cChat, "AddChat", 2);
+              if (add != 0) {
+                  void *args[2] = { local, str };
+                  api->invoke(add, chat, args);
+                  return;
+              }
+              api->log("host mod: метод AddChat не найден, ответ в чат невозможен");
+          }
+
+          static int host_now(const MlApi *api) {
+              void *client = get_instance(api, g_cAmongUsClient, 0);
+              return client != 0 ? am_host(api, client) : -1;
+          }
+
+          static void handle_command(const MlApi *api, void *chat, const char *text) {
+              char cmd[32] = { 0 }, arg[64] = { 0 };
+              sscanf(text, "/%31s %63s", cmd, arg);
+              for (char *c = cmd; *c; c++) if (*c >= 'A' && *c <= 'Z') *c = (char) (*c + 32);
+
+              char buf[300];
+              if (strcmp(cmd, "help") == 0) {
+                  chat_reply(api, chat, "Команды: /help, /roles, /map <карта>, /info, /addadmin. "
+                                        "Карты: Skeld, MiraHQ, Polus, Dleks, Airship, Fungle");
+              } else if (strcmp(cmd, "roles") == 0) {
+                  chat_reply(api, chat, "Собственных ролей пока нет, они появятся в следующих версиях Among Hosters.");
+              } else if (strcmp(cmd, "info") == 0) {
+                  int h = host_now(api);
+                  chat_reply(api, chat, h == 1 ? "Among Hosters: ты хост, команды хоста доступны."
+                                               : "Among Hosters: ты не хост, команды хоста недоступны.");
+              } else if (strcmp(cmd, "addadmin") == 0) {
+                  chat_reply(api, chat, "/addadmin пока не готова: система администраторов будет позже.");
+              } else if (strcmp(cmd, "map") == 0) {
+                  if (arg[0] == 0) {
+                      chat_reply(api, chat, "Пример: /map Dleks. Карты: Skeld, MiraHQ, Polus, Dleks, Airship, Fungle");
+                  } else if (host_now(api) != 1) {
+                      chat_reply(api, chat, "Менять карту может только хост комнаты.");
+                  } else {
+                      const char *found = 0;
+                      for (int i = 0; i < MAP_COUNT; i++) if (strcasecmp(MAP_NAMES[i], arg) == 0) found = MAP_NAMES[i];
+                      void *opts = get_options(api);
+                      if (found == 0) {
+                          chat_reply(api, chat, "Такой карты нет. Доступны: Skeld, MiraHQ, Polus, Dleks, Airship, Fungle");
+                      } else if (opts == 0) {
+                          chat_reply(api, chat, "Настройки комнаты недоступны: зайди в лобби.");
+                      } else if (set_map_on(api, opts, found) && sync_options(api)) {
+                          sprintf(buf, "Карта изменена на %s и разослана игрокам.", found);
+                          chat_reply(api, chat, buf);
+                      } else {
+                          chat_reply(api, chat, "Не удалось сменить карту, подробности в логе лаунчера.");
+                      }
+                  }
+              } else {
+                  chat_reply(api, chat, "Неизвестная команда. Напиши /help");
+              }
+          }
+
+          /* Перехват отправки сообщения в чате (главный поток). Команды обрабатываем сами, остальное идёт как обычно. */
+          static int chat_pre(const MlApi *api, void **args, void **ret) {
+              (void) ret;
+              void *chat = args[0];
+              if (chat == 0) return 0;
+
+              if (!g_chatDumped) {
+                  g_chatDumped = 1;
+                  api->dump_class(g_cChat);
+                  if (g_cTextBox != 0) api->dump_class(g_cTextBox);
+              }
+
+              char text[256];
+              void *tb = 0;
+              if (!read_chat_text(api, chat, text, sizeof(text), &tb)) {
+                  if (!g_chatReadFailLogged) {
+                      g_chatReadFailLogged = 1;
+                      api->log("host mod: не смог прочитать текст из поля чата (смотри DUMP выше)");
+                  }
+                  return 0;
+              }
+              if (text[0] != '/') return 0;
+
+              char buf[300];
+              sprintf(buf, "host mod: команда чата: %s", text);
+              api->log(buf);
+              handle_command(api, chat, text);
+
+              const void *clear = api->find_method(api->get_object_class(tb), "Clear", 0);
+              if (clear != 0) api->invoke(clear, tb, 0);
+              return 1; /* команду в чат не отправляем */
+          }
+
+          /* Наблюдение за убийствами: пока только пишем в лог, чтобы увидеть, как они устроены. */
+          static int murder_pre(const MlApi *api, void **args, void **ret) {
+              (void) ret;
+              const void *fId = api->find_field(g_cPlayerControl, "PlayerId");
+              if (fId == 0 || args[0] == 0 || args[1] == 0) return 0;
+              int off = api->field_offset(fId);
+              char buf[160];
+              sprintf(buf, "host mod: CheckMurder: игрок %d пытается убить игрока %d",
+                      *(unsigned char *) ((char *) args[0] + off), *(unsigned char *) ((char *) args[1] + off));
+              api->log(buf);
+              return 0;
           }
 
           /* Применяет одну настройку комнаты. Возвращает 1, если значение записано. */
@@ -2303,6 +2542,8 @@ jobs:
                   applied += apply_setting(api, optsClass, opts, &SETTINGS[i], value);
               }
               applied += apply_roles(api, optsClass, opts);
+              const char *mapName = cfg(api, "MapName");
+              if (mapName != 0) applied += set_map_on(api, opts, mapName);
 
               if (applied == 0) {
                   api->log("host mod: ни одна настройка комнаты не включена, рассылку пропускаю");
@@ -2370,12 +2611,16 @@ jobs:
           typedef const void *(*il2cpp_class_get_field_from_name_t)(const void *klass, const char *name);
           typedef int (*il2cpp_field_get_offset_t)(const void *field);
           typedef void (*il2cpp_field_static_get_value_t)(void *field, void *value);
+          typedef void (*il2cpp_field_static_set_value_t)(void *field, void *value);
           typedef const void *(*il2cpp_object_get_class_t)(void *obj);
           typedef const void *(*il2cpp_class_get_method_from_name_t)(const void *klass, const char *name, int argc);
           typedef void *(*il2cpp_runtime_invoke_t)(const void *method, void *obj, void **params, void **exc);
           typedef const void *(*il2cpp_class_get_methods_t)(const void *klass, void **iter);
           typedef const char *(*il2cpp_method_get_name_t)(const void *method);
           typedef unsigned int (*il2cpp_method_get_param_count_t)(const void *method);
+          typedef void *(*il2cpp_string_new_t)(const char *str);
+          typedef const unsigned short *(*il2cpp_string_chars_t)(void *str);
+          typedef int (*il2cpp_string_length_t)(void *str);
 
           static il2cpp_domain_get_t p_domain_get;
           static il2cpp_domain_get_assemblies_t p_domain_get_assemblies;
@@ -2391,12 +2636,16 @@ jobs:
           static il2cpp_class_get_field_from_name_t p_class_get_field_from_name;
           static il2cpp_field_get_offset_t p_field_get_offset;
           static il2cpp_field_static_get_value_t p_field_static_get_value;
+          static il2cpp_field_static_set_value_t p_field_static_set_value;
           static il2cpp_object_get_class_t p_object_get_class;
           static il2cpp_class_get_method_from_name_t p_class_get_method_from_name;
           static il2cpp_runtime_invoke_t p_runtime_invoke;
           static il2cpp_class_get_methods_t p_class_get_methods;
           static il2cpp_method_get_name_t p_method_get_name;
           static il2cpp_method_get_param_count_t p_method_get_param_count;
+          static il2cpp_string_new_t p_string_new;
+          static il2cpp_string_chars_t p_string_chars;
+          static il2cpp_string_length_t p_string_length;
 
           /* Для модуля поиска классов по всем сборкам сразу (мод не обязан знать, в какой сборке что лежит). */
           static const void **g_images;
@@ -2497,12 +2746,16 @@ jobs:
               p_class_get_field_from_name = (il2cpp_class_get_field_from_name_t) dlsym(h, "il2cpp_class_get_field_from_name");
               p_field_get_offset = (il2cpp_field_get_offset_t) dlsym(h, "il2cpp_field_get_offset");
               p_field_static_get_value = (il2cpp_field_static_get_value_t) dlsym(h, "il2cpp_field_static_get_value");
+              p_field_static_set_value = (il2cpp_field_static_set_value_t) dlsym(h, "il2cpp_field_static_set_value");
               p_object_get_class = (il2cpp_object_get_class_t) dlsym(h, "il2cpp_object_get_class");
               p_class_get_method_from_name = (il2cpp_class_get_method_from_name_t) dlsym(h, "il2cpp_class_get_method_from_name");
               p_runtime_invoke = (il2cpp_runtime_invoke_t) dlsym(h, "il2cpp_runtime_invoke");
               p_class_get_methods = (il2cpp_class_get_methods_t) dlsym(h, "il2cpp_class_get_methods");
               p_method_get_name = (il2cpp_method_get_name_t) dlsym(h, "il2cpp_method_get_name");
               p_method_get_param_count = (il2cpp_method_get_param_count_t) dlsym(h, "il2cpp_method_get_param_count");
+              p_string_new = (il2cpp_string_new_t) dlsym(h, "il2cpp_string_new");
+              p_string_chars = (il2cpp_string_chars_t) dlsym(h, "il2cpp_string_chars");
+              p_string_length = (il2cpp_string_length_t) dlsym(h, "il2cpp_string_length");
 
               return p_domain_get && p_domain_get_assemblies && p_assembly_get_image && p_image_get_class_count
                   && p_image_get_class && p_class_get_name && p_class_get_fields && p_field_get_name && p_thread_attach
@@ -2595,6 +2848,50 @@ jobs:
               return 1;
           }
 
+          static void *api_string_new(const char *utf8) {
+              if (p_string_new == NULL || utf8 == NULL) return NULL;
+              return p_string_new(utf8);
+          }
+
+          /* Переводит управляемую строку игры (UTF-16) в обычный UTF-8. Возвращает число записанных байт. */
+          static int api_string_to_utf8(void *str, char *out, int cap) {
+              if (out == NULL || cap < 1) return 0;
+              out[0] = 0;
+              if (str == NULL || p_string_chars == NULL || p_string_length == NULL) return 0;
+              int len = p_string_length(str);
+              const unsigned short *ch = p_string_chars(str);
+              if (len < 0 || len > 100000 || ch == NULL) return 0;
+              int o = 0;
+              for (int i = 0; i < len; i++) {
+                  unsigned int c = ch[i];
+                  if (c >= 0xD800 && c <= 0xDBFF && i + 1 < len && ch[i + 1] >= 0xDC00 && ch[i + 1] <= 0xDFFF) {
+                      c = 0x10000 + ((c - 0xD800) << 10) + (ch[i + 1] - 0xDC00);
+                      i++;
+                  }
+                  if (c < 0x80) {
+                      if (o + 1 >= cap) break;
+                      out[o++] = (char) c;
+                  } else if (c < 0x800) {
+                      if (o + 2 >= cap) break;
+                      out[o++] = (char) (0xC0 | (c >> 6));
+                      out[o++] = (char) (0x80 | (c & 0x3F));
+                  } else if (c < 0x10000) {
+                      if (o + 3 >= cap) break;
+                      out[o++] = (char) (0xE0 | (c >> 12));
+                      out[o++] = (char) (0x80 | ((c >> 6) & 0x3F));
+                      out[o++] = (char) (0x80 | (c & 0x3F));
+                  } else {
+                      if (o + 4 >= cap) break;
+                      out[o++] = (char) (0xF0 | (c >> 18));
+                      out[o++] = (char) (0x80 | ((c >> 12) & 0x3F));
+                      out[o++] = (char) (0x80 | ((c >> 6) & 0x3F));
+                      out[o++] = (char) (0x80 | (c & 0x3F));
+                  }
+              }
+              out[o] = 0;
+              return o;
+          }
+
           static const void *api_get_object_class(void *obj) {
               if (obj == NULL || p_object_get_class == NULL) return NULL;
               return p_object_get_class(obj);
@@ -2664,6 +2961,12 @@ jobs:
           typedef struct MlApi MlApi;
           typedef void (*mlapi_task_fn)(const MlApi *api, void *arg);
           typedef int (*mlapi_run_on_main_fn)(mlapi_task_fn fn, void *arg);
+          typedef int (*mlapi_hook_pre_fn)(const MlApi *api, void **args, void **ret);
+          typedef void (*mlapi_hook_post_fn)(const MlApi *api, void **args, void **ret);
+          typedef int (*mlapi_hook_method_fn)(const void *klass, const char *method, int argc,
+                                              mlapi_hook_pre_fn pre, mlapi_hook_post_fn post);
+          typedef void *(*mlapi_string_new_fn)(const char *utf8);
+          typedef int (*mlapi_string_to_utf8_fn)(void *str, char *out, int cap);
           typedef void *(*mlapi_get_static_object_fn)(const void *klass, const char *fieldName);
           typedef const void *(*mlapi_get_object_class_fn)(void *obj);
           typedef const char *(*mlapi_class_name_fn)(const void *klass);
@@ -2688,6 +2991,9 @@ jobs:
               mlapi_get_config_fn get_config;               /* v4: значения из файлов *.cfg рядом с модами */
               mlapi_get_static_int_fn get_static_int;       /* v5: числовые статические поля и константы перечислений */
               mlapi_run_on_main_fn run_on_main;             /* v6: выполнить функцию в главном потоке игры */
+              mlapi_hook_method_fn hook_method;             /* v7: перехват метода игры */
+              mlapi_string_new_fn string_new;               /* v7: создать строку игры из UTF-8 */
+              mlapi_string_to_utf8_fn string_to_utf8;       /* v7: прочитать строку игры как UTF-8 */
           };
 
           typedef void (*mod_init_fn)(const MlApi *api);
@@ -2724,6 +3030,63 @@ jobs:
               return ok;
           }
 
+          /* ===== Официальные требования Innersloth к модам (политика модов, AMCI) ===== */
+          /* 1) Мод, меняющий геймплей на официальных серверах, регистрируется при создании лобби:
+                в CurrentModRegistration.ModRegistrationGuidString кладётся собственный GUID мода.
+             2) Во всех частях игры должен показываться штамп мода: ModManager.Instance.ShowModStamp(). */
+          static const char *MOD_GUID = "d2ebf33a-0331-4cc4-be5e-211528924e37";
+          static const void *g_clsModReg = NULL;
+          static const void *g_clsModMgr = NULL;
+          static int g_regDone = 0, g_stampDone = 0, g_complyTick = 0, g_complyFailLogged = 0;
+
+          static void ensure_compliance(int onMainThread) {
+              if (g_regDone && (g_stampDone || !onMainThread)) return;
+              if ((g_complyTick++ % 30) != 0) return;
+              char buf[200];
+
+              if (!g_regDone) {
+                  const void *f = g_clsModReg != NULL ? api_find_field(g_clsModReg, "ModRegistrationGuidString") : NULL;
+                  if (f == NULL || p_field_static_set_value == NULL || p_field_static_get_value == NULL) {
+                      if (!g_complyFailLogged) {
+                          g_complyFailLogged = 1;
+                          api_log("регистрация мода: поле ModRegistrationGuidString или нужные функции недоступны");
+                      }
+                  } else {
+                      void *str = api_string_new(MOD_GUID);
+                      if (str != NULL) {
+                          p_field_static_set_value((void *) f, str);
+                          void *back = NULL;
+                          p_field_static_get_value((void *) f, &back);
+                          char got[80];
+                          api_string_to_utf8(back, got, sizeof(got));
+                          if (strcmp(got, MOD_GUID) == 0) {
+                              g_regDone = 1;
+                              snprintf(buf, sizeof(buf), "регистрация мода: GUID %s записан, лобби будут помечены как модифицированные", MOD_GUID);
+                              api_log(buf);
+                          } else if (!g_complyFailLogged) {
+                              g_complyFailLogged = 1;
+                              snprintf(buf, sizeof(buf), "регистрация мода: после записи прочитано '%s', ожидалось GUID", got);
+                              api_log(buf);
+                          }
+                      }
+                  }
+              }
+
+              if (onMainThread && !g_stampDone && g_clsModMgr != NULL) {
+                  static const char *names[] = { "<Instance>k__BackingField", "Instance", "instance" };
+                  void *inst = NULL;
+                  for (int i = 0; i < 3 && inst == NULL; i++) inst = api_get_static_object(g_clsModMgr, names[i]);
+                  if (inst != NULL) {
+                      const void *m = api_find_method(g_clsModMgr, "ShowModStamp", 0);
+                      if (m != NULL) {
+                          api_invoke(m, inst, NULL);
+                          g_stampDone = 1;
+                          api_log("штамп мода: ModManager.ShowModStamp() вызван");
+                      }
+                  }
+              }
+          }
+
           /* Вызывается из главного потока игры каждый кадр. */
           static void run_main_work(void) {
               if (g_frameCount == 0) {
@@ -2733,6 +3096,7 @@ jobs:
                   api_log(m);
               }
               g_frameCount++;
+              ensure_compliance(1);
               if (g_frameCount == 600) api_log("main hook: прошло 600 кадров, игра работает");
 
               for (int i = 0; i < g_mainTickCount; i++) g_mainTicks[i](&g_api);
@@ -2768,6 +3132,14 @@ jobs:
           }
 
           static int install_main_hook(void) {
+              g_clsModReg = api_find_class(NULL, "CurrentModRegistration");
+              g_clsModMgr = api_find_class(NULL, "ModManager");
+              {
+                  char cm[160];
+                  snprintf(cm, sizeof(cm), "официальные классы: CurrentModRegistration=%s, ModManager=%s",
+                           g_clsModReg ? "да" : "НЕТ", g_clsModMgr ? "да" : "НЕТ");
+                  api_log(cm);
+              }
               static const struct { const char *cls; const char *method; } cands[] = {
                   { "HudManager", "Update" }, { "GameStartManager", "Update" }, { "PlayerControl", "FixedUpdate" }
               };
@@ -2808,6 +3180,104 @@ jobs:
               }
               api_log("main hook: подходящая функция не найдена, моды останутся в фоновом потоке");
               return 0;
+          }
+
+          /* ===== Перехват произвольных методов для модов ===== */
+          #define MAX_HOOKS 16
+          typedef struct {
+              void *target;
+              unsigned char saved[16];
+              unsigned char patch[16];
+              mlapi_hook_pre_fn pre;
+              mlapi_hook_post_fn post;
+              int used;
+              int installed;
+          } HookSlot;
+          static HookSlot g_hooks[MAX_HOOKS];
+          static int g_hookCount = 0;
+
+          typedef void *(*orig6_fn)(void *, void *, void *, void *, void *, void *);
+
+          /* Все перехваты общие: до 6 целочисленных аргументов (указатели, bool, enum), без дробных. */
+          static void *hook_dispatch(int slot, void *a0, void *a1, void *a2, void *a3, void *a4, void *a5) {
+              HookSlot *h = &g_hooks[slot];
+              void *args[6] = { a0, a1, a2, a3, a4, a5 };
+              void *ret = NULL;
+              if (h->pre != NULL && h->pre(&g_api, args, &ret)) return ret; /* мод сам ответил, оригинал не вызываем */
+              write_code(h->target, h->saved, 16);
+              ret = ((orig6_fn) h->target)(args[0], args[1], args[2], args[3], args[4], args[5]);
+              write_code(h->target, h->patch, 16);
+              if (h->post != NULL) h->post(&g_api, args, &ret);
+              return ret;
+          }
+
+          #define HOOK_STUB(n) static void *hook_stub##n(void *a, void *b, void *c, void *d, void *e, void *f) { \
+              return hook_dispatch(n, a, b, c, d, e, f); }
+          HOOK_STUB(0) HOOK_STUB(1) HOOK_STUB(2) HOOK_STUB(3) HOOK_STUB(4) HOOK_STUB(5) HOOK_STUB(6) HOOK_STUB(7)
+          HOOK_STUB(8) HOOK_STUB(9) HOOK_STUB(10) HOOK_STUB(11) HOOK_STUB(12) HOOK_STUB(13) HOOK_STUB(14) HOOK_STUB(15)
+          typedef void *(*stub_fn)(void *, void *, void *, void *, void *, void *);
+          static const stub_fn g_stubs[MAX_HOOKS] = {
+              hook_stub0, hook_stub1, hook_stub2, hook_stub3, hook_stub4, hook_stub5, hook_stub6, hook_stub7,
+              hook_stub8, hook_stub9, hook_stub10, hook_stub11, hook_stub12, hook_stub13, hook_stub14, hook_stub15
+          };
+
+          /* Реальная установка: выполняется в главном потоке, когда он точно не исполняет эту функцию. */
+          static void install_hook_slot(int slot) {
+              HookSlot *h = &g_hooks[slot];
+              long ps = sysconf(_SC_PAGESIZE);
+              uintptr_t page = (uintptr_t) h->target & ~((uintptr_t) ps - 1);
+              size_t span = ((uintptr_t) h->target + 16) - page;
+              if (mprotect((void *) page, span, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+                  api_log("hook: mprotect отказал, перехват не установлен");
+                  return;
+              }
+              memcpy(h->saved, h->target, 16);
+              uint32_t ldr = 0x58000050, br = 0xD61F0200;
+              uint64_t target = (uint64_t) (uintptr_t) g_stubs[slot];
+              memcpy(h->patch, &ldr, 4);
+              memcpy(h->patch + 4, &br, 4);
+              memcpy(h->patch + 8, &target, 8);
+              write_code(h->target, h->patch, 16);
+              h->installed = 1;
+          }
+
+          static void install_hook_task(const MlApi *api, void *arg) {
+              (void) api;
+              install_hook_slot((int) (intptr_t) arg);
+          }
+
+          static int api_hook_method(const void *klass, const char *method, int argc, mlapi_hook_pre_fn pre, mlapi_hook_post_fn post) {
+              char m[200];
+              if (g_hookCount >= MAX_HOOKS) { api_log("hook: слишком много перехватов"); return -1; }
+              const void *mi = api_find_method(klass, method, argc);
+              if (mi == NULL) {
+                  snprintf(m, sizeof(m), "hook: метод %s(%d) не найден", method, argc);
+                  api_log(m);
+                  return -1;
+              }
+              void *addr = *(void **) mi;
+              Dl_info info;
+              if (addr == NULL || !dladdr(addr, &info) || info.dli_fname == NULL || strstr(info.dli_fname, "libil2cpp") == NULL) {
+                  snprintf(m, sizeof(m), "hook: адрес метода %s вне libil2cpp, пропускаю", method);
+                  api_log(m);
+                  return -1;
+              }
+              for (int i = 0; i < g_hookCount; i++) {
+                  if (g_hooks[i].target == addr) { api_log("hook: этот метод уже перехвачен"); return -1; }
+              }
+              int slot = g_hookCount++;
+              g_hooks[slot].target = addr;
+              g_hooks[slot].pre = pre;
+              g_hooks[slot].post = post;
+              g_hooks[slot].used = 1;
+              if (g_mainHookActive && api_run_on_main(install_hook_task, (void *) (intptr_t) slot)) {
+                  snprintf(m, sizeof(m), "hook: %s(%d) поставлен в очередь установки (слот %d)", method, argc, slot);
+              } else {
+                  install_hook_slot(slot);
+                  snprintf(m, sizeof(m), "hook: %s(%d) установлен сразу (слот %d, главный хук недоступен)", method, argc, slot);
+              }
+              api_log(m);
+              return slot;
           }
 
           /* --- Настройки из файлов *.cfg (строки вида ключ=значение) --- */
@@ -2910,7 +3380,7 @@ jobs:
               }
               AAssetDir_close(dir);
 
-              g_api.version = 6;
+              g_api.version = 7;
               g_api.log = api_log;
               g_api.find_class = api_find_class;
               g_api.find_field = api_find_field;
@@ -2924,6 +3394,9 @@ jobs:
               g_api.get_config = api_get_config;
               g_api.get_static_int = api_get_static_int;
               g_api.run_on_main = api_run_on_main;
+              g_api.hook_method = api_hook_method;
+              g_api.string_new = api_string_new;
+              g_api.string_to_utf8 = api_string_to_utf8;
 
               /* Проход 2: запускаем моды. */
               int modCount = 0;
@@ -3042,10 +3515,9 @@ jobs:
               g_mod_env = env;
               g_mod_app = app;
               send_log(env, app, "== MOD LOADER ==");
+              install_main_hook(); /* до загрузки модов: их перехваты ставятся уже через главный поток */
               load_mods(env, app);
               send_log(env, app, "== MOD LOADER END ==");
-
-              install_main_hook();
 
               if (p_field_static_get_value == NULL) {
                   send_log(env, app, "ВНИМАНИЕ: il2cpp_field_static_get_value недоступна, get_static_object вернёт NULL");
@@ -3054,6 +3526,7 @@ jobs:
               /* Бесконечный цикл: этот поток уже привязан к домену IL2CPP, поэтому безопасно дёргать моды отсюда. */
               while (g_tick_count > 0) {
                   usleep(100000);
+                  if (!g_mainHookActive) ensure_compliance(0);
                   for (int i = 0; i < g_tick_count; i++) g_ticks[i](&g_api);
               }
 
