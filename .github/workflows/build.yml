@@ -788,7 +788,9 @@ jobs:
           package dev.mylauncher
 
           import android.content.Context
+          import android.content.pm.PackageManager
           import android.os.Build
+          import java.security.MessageDigest
           import java.io.File
           import java.util.zip.ZipFile
 
@@ -828,11 +830,38 @@ jobs:
                       Logger.log("Among Us not readable: " + e)
                   }
 
+                  Logger.log("-- Подписи (публичные отпечатки сертификатов) --")
+                  logSigning(ctx, Clone.OLD_PKG, "оригинал")
+                  logSigning(ctx, Clone.NEW_PKG, "копия")
+
                   Logger.log("-- Mods --")
                   for (m in store.list()) {
                       logZip(store.path(m.name), m.name)
                   }
                   Logger.log("== END ==")
+              }
+
+              @Suppress("DEPRECATION")
+              private fun logSigning(ctx: Context, pkg: String, label: String) {
+                  try {
+                      val pm = ctx.packageManager
+                      val sigs = if (Build.VERSION.SDK_INT >= 28) {
+                          pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES).signingInfo?.apkContentsSigners
+                      } else {
+                          pm.getPackageInfo(pkg, PackageManager.GET_SIGNATURES).signatures
+                      }
+                      if (sigs == null || sigs.isEmpty()) {
+                          Logger.log("Подпись ($label, $pkg): не удалось получить")
+                          return
+                      }
+                      for (s in sigs) {
+                          val sha1 = MessageDigest.getInstance("SHA-1").digest(s.toByteArray())
+                              .joinToString(":") { "%02X".format(it) }
+                          Logger.log("Подпись ($label, $pkg): SHA-1 $sha1")
+                      }
+                  } catch (e: Exception) {
+                      Logger.log("Подпись ($label, $pkg): недоступна ($e)")
+                  }
               }
 
               private fun logApk(path: String) {
@@ -1845,6 +1874,7 @@ jobs:
           import com.google.android.gms.auth.api.signin.GoogleSignInClient;
           import com.google.android.gms.auth.api.signin.GoogleSignInOptions;
           import com.google.android.gms.common.api.ApiException;
+          import com.google.android.gms.common.api.Status;
           import com.google.android.gms.tasks.OnCompleteListener;
           import com.google.android.gms.tasks.Task;
 
@@ -1948,10 +1978,74 @@ jobs:
                           String name = a.getClass().getName();
                           send("activity destroyed: " + name);
                           if (name.contains("SignInHubActivity") || name.contains("GoogleSignIn")) {
+                              reportSignInHubResult(a);
                               pendingCheck = true;
                           }
                       }
                   });
+              }
+
+              /**
+               * Диагностика входа: читает, чем закончилось окно выбора аккаунта Google, и разбирает ответ
+               * официальным методом GoogleSignIn.getSignedInAccountFromIntent. Ничего не подменяет.
+               * В лог попадают только коды и названия ключей, но не данные аккаунта.
+               */
+              private static void reportSignInHubResult(Activity a) {
+                  try {
+                      send("== SIGN-IN RESULT ==");
+                      int resultCode = 0;
+                      Intent data = null;
+                      boolean read = false;
+                      try {
+                          java.lang.reflect.Field fc = Activity.class.getDeclaredField("mResultCode");
+                          fc.setAccessible(true);
+                          resultCode = fc.getInt(a);
+                          java.lang.reflect.Field fd = Activity.class.getDeclaredField("mResultData");
+                          fd.setAccessible(true);
+                          data = (Intent) fd.get(a);
+                          read = true;
+                      } catch (Throwable e) {
+                          send("результат окна входа прочитать не удалось (скрытый API): " + e);
+                      }
+                      if (read) {
+                          send("resultCode = " + resultCode + " (-1 = OK, 0 = отмена)");
+                          if (data == null) {
+                              send("данных результата нет");
+                          } else {
+                              try {
+                                  data.setExtrasClassLoader(Status.class.getClassLoader());
+                                  Bundle ex = data.getExtras();
+                                  send("ключи результата: " + (ex == null ? "нет" : ex.keySet().toString()));
+                              } catch (Throwable e) {
+                                  send("ключи результата прочитать не удалось: " + e);
+                              }
+                              Task<GoogleSignInAccount> t = GoogleSignIn.getSignedInAccountFromIntent(data);
+                              if (t.isSuccessful()) {
+                                  send("разбор результата: ВХОД УСПЕШЕН (данные аккаунта не логируются)");
+                              } else {
+                                  Exception e = t.getException();
+                                  if (e instanceof ApiException) {
+                                      int code = ((ApiException) e).getStatusCode();
+                                      send("разбор результата: ОШИБКА statusCode=" + code + " ("
+                                          + com.google.android.gms.common.api.CommonStatusCodes.getStatusCodeString(code) + ")");
+                                  } else {
+                                      send("разбор результата: ошибка без кода: " + e);
+                                  }
+                              }
+                          }
+                      }
+                      try {
+                          Intent req = a.getIntent();
+                          Bundle rb = req == null ? null : req.getExtras();
+                          if (rb != null) rb.setClassLoader(Status.class.getClassLoader());
+                          send("ключи запроса игры: " + (rb == null ? "нет" : rb.keySet().toString()));
+                      } catch (Throwable e) {
+                          send("ключи запроса прочитать не удалось: " + e);
+                      }
+                      send("== SIGN-IN RESULT END ==");
+                  } catch (Throwable e) {
+                      send("диагностика входа упала: " + e);
+                  }
               }
 
               /** Спрашивает у официального GoogleSignIn-SDK его текущее состояние и, если есть, код ошибки. */
@@ -1960,7 +2054,7 @@ jobs:
                   try {
                       GoogleSignInAccount last = GoogleSignIn.getLastSignedInAccount(activity);
                       if (last != null) {
-                          send("getLastSignedInAccount: ЕСТЬ аккаунт, email=" + last.getEmail() + ", id=" + last.getId());
+                          send("getLastSignedInAccount: аккаунт есть (данные не логируются)");
                       } else {
                           send("getLastSignedInAccount: null (вход не завершён)");
                       }
@@ -1976,7 +2070,7 @@ jobs:
                           public void onComplete(Task<GoogleSignInAccount> task) {
                               if (task.isSuccessful()) {
                                   GoogleSignInAccount acc = task.getResult();
-                                  send("silentSignIn: УСПЕХ, email=" + (acc != null ? acc.getEmail() : "null"));
+                                  send("silentSignIn: УСПЕХ (данные аккаунта не логируются)");
                               } else {
                                   Exception e = task.getException();
                                   if (e instanceof ApiException) {
