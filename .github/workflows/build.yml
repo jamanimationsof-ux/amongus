@@ -1985,6 +1985,21 @@ jobs:
                   });
               }
 
+              /** Описывает Bundle: названия ключей и тип значений (сами значения не показываем). */
+              private static String describe(Bundle b) {
+                  if (b == null) return "нет";
+                  StringBuilder sb = new StringBuilder();
+                  try {
+                      for (String k : b.keySet()) {
+                          Object v = b.get(k);
+                          sb.append(k).append('(').append(v == null ? "null" : v.getClass().getSimpleName()).append(") ");
+                      }
+                  } catch (Throwable e) {
+                      sb.append("ошибка чтения: ").append(e);
+                  }
+                  return sb.length() == 0 ? "пусто" : sb.toString().trim();
+              }
+
               /**
                * Диагностика входа: читает, чем закончилось окно выбора аккаунта Google, и разбирает ответ
                * официальным методом GoogleSignIn.getSignedInAccountFromIntent. Ничего не подменяет.
@@ -2015,7 +2030,10 @@ jobs:
                               try {
                                   data.setExtrasClassLoader(Status.class.getClassLoader());
                                   Bundle ex = data.getExtras();
-                                  send("ключи результата: " + (ex == null ? "нет" : ex.keySet().toString()));
+                                  if (ex != null) ex.setClassLoader(Status.class.getClassLoader());
+                                  send("ключи результата: " + describe(ex));
+                                  Status st = data.getParcelableExtra("googleSignInStatus");
+                                  send("статус из результата: " + (st == null ? "в данных нет googleSignInStatus" : st.toString()));
                               } catch (Throwable e) {
                                   send("ключи результата прочитать не удалось: " + e);
                               }
@@ -2038,7 +2056,7 @@ jobs:
                           Intent req = a.getIntent();
                           Bundle rb = req == null ? null : req.getExtras();
                           if (rb != null) rb.setClassLoader(Status.class.getClassLoader());
-                          send("ключи запроса игры: " + (rb == null ? "нет" : rb.keySet().toString()));
+                          send("ключи запроса игры: " + describe(rb));
                       } catch (Throwable e) {
                           send("ключи запроса прочитать не удалось: " + e);
                       }
