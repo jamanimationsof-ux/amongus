@@ -3368,6 +3368,7 @@ jobs:
           /* 1) Мод, меняющий геймплей на официальных серверах, регистрируется при создании лобби:
                 в CurrentModRegistration.ModRegistrationGuidString кладётся собственный GUID мода.
              2) Во всех частях игры должен показываться штамп мода: ModManager.Instance.ShowModStamp(). */
+          static const char *api_get_config(const char *key);
           static const char *MOD_GUID = "d2ebf33a-0331-4cc4-be5e-211528924e37";
           static const void *g_clsModReg = NULL;
           static const void *g_clsModMgr = NULL;
@@ -3378,6 +3379,15 @@ jobs:
               if ((g_complyTick++ % 30) != 0) return;
               char buf[200];
 
+              if (!g_regDone) {
+                  /* Регистрация GUID нужна только модам для ВСЕХ клиентов: она закрывает лобби для обычных игроков.
+                     Для host-only модов используется флаг +25 (см. install_host_authority_flag). */
+                  const char *useGuid = api_get_config("UseModGuid");
+                  if (useGuid == NULL || atoi(useGuid) == 0) {
+                      g_regDone = 1;
+                      api_log("регистрация GUID выключена (host-only режим: используется флаг +25)");
+                  }
+              }
               if (!g_regDone) {
                   const void *f = g_clsModReg != NULL ? api_find_field(g_clsModReg, "ModRegistrationGuidString") : NULL;
                   if (f == NULL || p_field_static_set_value == NULL || p_field_static_get_value == NULL) {
@@ -3635,6 +3645,48 @@ jobs:
               (*env)->PopLocalFrame(env, NULL);
           }
 
+          /* ===== Официальный флаг host-only модов: сетевая версия клиента + 25 ("режим полномочий хоста") ===== */
+          static int g_flagLogged = 0;
+
+          static void post_broadcast_version(const MlApi *api, void **args, void **ret) {
+              (void) api;
+              (void) args;
+              int before = (int) (intptr_t) *ret;
+              if (!g_flagLogged) {
+                  g_flagLogged = 1;
+                  char m[120];
+                  snprintf(m, sizeof(m), "флаг +25: сетевая версия была %d, стала %d", before, before + 25);
+                  api_log(m);
+              }
+              *ret = (void *) ((intptr_t) *ret + 25);
+          }
+
+          /* В игре есть несколько классов с именем Constants: берём тот, где есть нужный метод. */
+          static const void *find_class_with_method(const char *name, const char *method, int argc) {
+              for (size_t i = 0; i < g_image_count; i++) {
+                  size_t cc = p_image_get_class_count(g_images[i]);
+                  for (size_t j = 0; j < cc; j++) {
+                      const void *k = p_image_get_class(g_images[i], j);
+                      if (k == NULL) continue;
+                      const char *n = p_class_get_name(k);
+                      if (n != NULL && strcmp(n, name) == 0 && p_class_get_method_from_name(k, method, argc) != NULL) return k;
+                  }
+              }
+              return NULL;
+          }
+
+          static void install_host_authority_flag(void) {
+              const void *k = find_class_with_method("Constants", "GetBroadcastVersion", 0);
+              if (k == NULL) {
+                  api_log("флаг +25: класс с GetBroadcastVersion не найден, host-only регистрация не выполнена");
+                  return;
+              }
+              int h = api_hook_method(k, "GetBroadcastVersion", 0, NULL, post_broadcast_version);
+              char m[120];
+              snprintf(m, sizeof(m), "флаг +25: перехват GetBroadcastVersion поставлен (слот %d)", h);
+              api_log(m);
+          }
+
           /* --- Настройки из файлов *.cfg (строки вида ключ=значение) --- */
           static char g_cfg_keys[64][48];
           static char g_cfg_vals[64][48];
@@ -3873,6 +3925,7 @@ jobs:
               g_mod_app = app;
               send_log(env, app, "== MOD LOADER ==");
               install_main_hook(); /* до загрузки модов: их перехваты ставятся уже через главный поток */
+              install_host_authority_flag();
               load_mods(env, app);
               send_log(env, app, "== MOD LOADER END ==");
 
