@@ -2934,6 +2934,7 @@ jobs:
           #include <sys/stat.h>
           #include <sys/mman.h>
           #include <sys/syscall.h>
+          #include <time.h>
           #include <stdint.h>
           #include <sys/types.h>
 
@@ -3391,6 +3392,7 @@ jobs:
           static const void *g_clsModReg = NULL;
           static const void *g_clsModMgr = NULL;
           static int g_regDone = 0, g_stampDone = 0, g_complyTick = 0, g_complyFailLogged = 0;
+          static int g_stampTries = 0, g_stampWarned = 0;
 
           static void ensure_compliance(int onMainThread) {
               if (g_regDone && (g_stampDone || !onMainThread)) return;
@@ -3435,15 +3437,26 @@ jobs:
               }
 
               if (onMainThread && !g_stampDone && g_clsModMgr != NULL) {
-                  static const char *names[] = { "<Instance>k__BackingField", "Instance", "instance" };
+                  static const char *names[] = { "_instance", "<Instance>k__BackingField", "Instance", "instance" };
                   void *inst = NULL;
-                  for (int i = 0; i < 3 && inst == NULL; i++) inst = api_get_static_object(g_clsModMgr, names[i]);
+                  for (int i = 0; i < 4 && inst == NULL; i++) inst = api_get_static_object(g_clsModMgr, names[i]);
                   if (inst != NULL) {
                       const void *m = api_find_method(g_clsModMgr, "ShowModStamp", 0);
                       if (m != NULL) {
                           api_invoke(m, inst, NULL);
                           g_stampDone = 1;
                           api_log("штамп мода: ModManager.ShowModStamp() вызван");
+                      } else if (!g_stampWarned) {
+                          g_stampWarned = 1;
+                          api_log("штамп мода: метод ShowModStamp не найден в ModManager");
+                          api_dump_class(g_clsModMgr);
+                      }
+                  } else {
+                      g_stampTries++;
+                      if (g_stampTries == 10 && !g_stampWarned) {
+                          g_stampWarned = 1;
+                          api_log("штамп мода: экземпляр ModManager не найден ни под одним из имён поля");
+                          api_dump_class(g_clsModMgr);
                       }
                   }
               }
@@ -3705,6 +3718,58 @@ jobs:
               api_log(m);
           }
 
+          /* ===== Драйверы кадров: функции, которые игра вызывает каждый кадр из главного потока ===== */
+          static long long g_lastRunNs = 0;
+
+          /* Драйверов несколько (меню и лобби), поэтому за один кадр работу выполняем только один раз. */
+          static void run_main_work_gated(void) {
+              struct timespec ts;
+              clock_gettime(CLOCK_MONOTONIC, &ts);
+              long long now = (long long) ts.tv_sec * 1000000000LL + ts.tv_nsec;
+              if (now - g_lastRunNs < 4000000LL) return;
+              g_lastRunNs = now;
+              run_main_work();
+          }
+
+          static int driver_pre(const MlApi *api, void **args, void **ret) {
+              (void) api;
+              (void) args;
+              (void) ret;
+              run_main_work_gated();
+              return 0; /* оригинал выполняется как обычно */
+          }
+
+          static void install_main_drivers(void) {
+              g_clsModReg = api_find_class(NULL, "CurrentModRegistration");
+              g_clsModMgr = api_find_class(NULL, "ModManager");
+              char m[200];
+              snprintf(m, sizeof(m), "официальные классы: CurrentModRegistration=%s, ModManager=%s",
+                       g_clsModReg ? "да" : "НЕТ", g_clsModMgr ? "да" : "НЕТ");
+              api_log(m);
+
+              static const struct { const char *cls; const char *method; } cands[] = {
+                  { "EOSManager", "Update" }, { "MainMenuManager", "Update" }, { "HudManager", "Update" }, { "GameStartManager", "Update" }
+              };
+              int installed = 0;
+              for (int i = 0; i < 4; i++) {
+                  const void *k = api_find_class(NULL, cands[i].cls);
+                  if (k == NULL) continue;
+                  int h = api_hook_method(k, cands[i].method, 0, driver_pre, NULL);
+                  if (h >= 0) {
+                      installed++;
+                      snprintf(m, sizeof(m), "драйвер кадров: %s.%s (слот %d)", cands[i].cls, cands[i].method, h);
+                      api_log(m);
+                  }
+              }
+              if (installed > 0) {
+                  g_mainHookActive = 1; /* с этого момента перехваты модов ставятся уже в главном потоке */
+                  snprintf(m, sizeof(m), "драйверов кадров установлено: %d", installed);
+                  api_log(m);
+              } else {
+                  api_log("драйвер кадров не найден: моды останутся в фоновом потоке");
+              }
+          }
+
           /* --- Настройки из файлов *.cfg (строки вида ключ=значение) --- */
           static char g_cfg_keys[64][48];
           static char g_cfg_vals[64][48];
@@ -3942,8 +4007,8 @@ jobs:
               g_mod_env = env;
               g_mod_app = app;
               send_log(env, app, "== MOD LOADER ==");
-              install_main_hook(); /* до загрузки модов: их перехваты ставятся уже через главный поток */
-              install_host_authority_flag();
+              install_host_authority_flag(); /* сразу, пока игра в меню: главный драйвер ещё не включён */
+              install_main_drivers();        /* до загрузки модов: их перехваты ставятся уже через главный поток */
               load_mods(env, app);
               send_log(env, app, "== MOD LOADER END ==");
 
