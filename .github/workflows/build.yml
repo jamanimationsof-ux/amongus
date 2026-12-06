@@ -23,15 +23,19 @@ jobs:
         run: |
           mkdir -p $(dirname app/build.gradle.kts)
           cat > app/build.gradle.kts <<'EOF_0'
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.TimeZone
+
           plugins {
               id("com.android.application")
               id("org.jetbrains.kotlin.android")
           }
 
           // Время сборки (UTC): показывается в приложении, чтобы отличать сборки друг от друга
-          val buildStamp: String = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm").apply {
-              timeZone = java.util.TimeZone.getTimeZone("UTC")
-          }.format(java.util.Date())
+          val buildStamp: String = SimpleDateFormat("yyyy-MM-dd HH:mm").apply {
+              timeZone = TimeZone.getTimeZone("UTC")
+          }.format(Date())
 
           android {
               namespace = "dev.mylauncher"
