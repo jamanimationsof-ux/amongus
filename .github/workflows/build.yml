@@ -28,6 +28,11 @@ jobs:
               id("org.jetbrains.kotlin.android")
           }
 
+          // Время сборки (UTC): показывается в приложении, чтобы отличать сборки друг от друга
+          val buildStamp: String = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm").apply {
+              timeZone = java.util.TimeZone.getTimeZone("UTC")
+          }.format(java.util.Date())
+
           android {
               namespace = "dev.mylauncher"
               compileSdk = 34
@@ -36,8 +41,10 @@ jobs:
                   applicationId = "dev.mylauncher"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 1
-                  versionName = "0.1"
+                  // Версию повышаем при каждом изменении: 0.9.x, дальше 1.0 когда всё стабильно
+                  versionCode = 92
+                  versionName = "0.9.2"
+                  buildConfigField("String", "BUILD_TIME", "\"$buildStamp UTC\"")
               }
 
               signingConfigs {
@@ -53,6 +60,10 @@ jobs:
                   getByName("debug") {
                       signingConfig = signingConfigs.getByName("fixed")
                   }
+              }
+
+              buildFeatures {
+                  buildConfig = true
               }
 
               compileOptions {
@@ -591,7 +602,7 @@ jobs:
                   }
                   val cfg = HostSettings.buildConfig(ctx)
                   Logger.log("Файл настроек для копии:\n" + cfg)
-                  extraMap["assets/mods/host_settings.cfg"] = (cfg + "command_token=" + Console.token(ctx) + "\n").toByteArray()
+                  extraMap["assets/mods/host_settings.cfg"] = (cfg + "command_token=" + Console.token(ctx) + "\nlauncher_version=" + BuildConfig.VERSION_NAME + "\nlauncher_build=" + BuildConfig.BUILD_TIME + "\n").toByteArray()
                   embedUserMods(ctx, extraMap)
                   val extraAssets: Map<String, ByteArray>? = extraMap
 
@@ -1335,7 +1346,7 @@ jobs:
                       log("CRASH: " + android.util.Log.getStackTraceString(e))
                       previous?.uncaughtException(t, e)
                   }
-                  log("--- launcher started ---")
+                  log("--- launcher started, версия " + BuildConfig.VERSION_NAME + " (" + BuildConfig.BUILD_TIME + ") ---")
               }
 
               @Synchronized
@@ -1418,6 +1429,7 @@ jobs:
                       setPadding(dp(16), dp(24), dp(16), dp(16))
                   }
                   root.addView(text("Among Hosters", 26f))
+                  root.addView(text("Версия " + BuildConfig.VERSION_NAME + " · сборка " + BuildConfig.BUILD_TIME, 12f, Color.GRAY))
                   status = text("", 15f, Color.LTGRAY).apply { setPadding(0, dp(8), 0, dp(12)) }
                   root.addView(status)
 
@@ -1557,7 +1569,7 @@ jobs:
                   }
                   busy = true
                   window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                  Logger.log("== CLONE START ==")
+                  Logger.log("== CLONE START == (лаунчер " + BuildConfig.VERSION_NAME + ", сборка " + BuildConfig.BUILD_TIME + ")")
                   Thread {
                       try {
                           val files = Clone.build(this) { msg -> runOnUiThread { cloneStatus.text = msg } }
@@ -2269,7 +2281,13 @@ jobs:
 
           __attribute__((visibility("default")))
           void mylauncher_mod_init(const MlApi *api) {
-              api->log("host mod: старт");
+              {
+                  const char *lv = api->get_config != 0 ? api->get_config("launcher_version") : 0;
+                  const char *lb = api->get_config != 0 ? api->get_config("launcher_build") : 0;
+                  char vbuf[160];
+                  snprintf(vbuf, sizeof(vbuf), "host mod: старт; копия собрана лаунчером %s (сборка %s)", lv ? lv : "?", lb ? lb : "?");
+                  api->log(vbuf);
+              }
               if (api->version < 5 || api->get_config == 0) {
                   api->log("host mod: нужен API версии 5, мод отключён");
                   return;
