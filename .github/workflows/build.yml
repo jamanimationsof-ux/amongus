@@ -46,8 +46,8 @@ jobs:
                   minSdk = 24
                   targetSdk = 34
                   // Версию повышаем при каждом изменении: 0.9.x, дальше 1.0 когда всё стабильно
-                  versionCode = 92
-                  versionName = "0.9.2"
+                  versionCode = 93
+                  versionName = "0.9.3"
                   buildConfigField("String", "BUILD_TIME", "\"$buildStamp UTC\"")
               }
 
@@ -116,6 +116,7 @@ jobs:
 
                   <activity android:name=".LogActivity" />
                   <activity android:name=".SettingsActivity" />
+                  <activity android:name=".AppSettingsActivity" />
                   <activity android:name=".ConsoleActivity" />
 
                   <receiver
@@ -291,8 +292,87 @@ jobs:
               }
           }
           EOF_2
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/AppSettingsActivity.kt)
+          cat > app/src/main/java/dev/mylauncher/AppSettingsActivity.kt <<'EOF_3'
+          package dev.mylauncher
+
+          import android.app.Activity
+          import android.graphics.Color
+          import android.os.Bundle
+          import android.view.ViewGroup
+          import android.widget.LinearLayout
+          import android.widget.RadioButton
+          import android.widget.RadioGroup
+          import android.widget.ScrollView
+          import android.widget.TextView
+
+          /** Настройки самого приложения: сейчас только язык интерфейса. */
+          class AppSettingsActivity : Activity() {
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  L.init(this)
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(16), dp(24), dp(16), dp(24))
+                  }
+                  root.addView(TextView(this).apply {
+                      text = L.t("Settings", "Настройки")
+                      textSize = 22f
+                      setTextColor(Color.WHITE)
+                  })
+                  root.addView(TextView(this).apply {
+                      text = L.t("Language", "Язык")
+                      textSize = 16f
+                      setTextColor(Color.parseColor("#7FD6C2"))
+                      setPadding(0, dp(16), 0, dp(4))
+                  })
+
+                  val group = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
+                  val en = RadioButton(this).apply {
+                      text = "English"
+                      setTextColor(Color.WHITE)
+                      id = 1
+                      isChecked = L.lang != "ru"
+                  }
+                  val ru = RadioButton(this).apply {
+                      text = "Русский"
+                      setTextColor(Color.WHITE)
+                      id = 2
+                      isChecked = L.lang == "ru"
+                  }
+                  group.addView(en)
+                  group.addView(ru)
+                  group.setOnCheckedChangeListener { _, checkedId ->
+                      val chosen = if (checkedId == 2) "ru" else "en"
+                      if (chosen != L.lang) {
+                          L.set(this, chosen)
+                          Logger.log("Language changed to $chosen")
+                          recreate()
+                      }
+                  }
+                  root.addView(group)
+
+                  root.addView(TextView(this).apply {
+                      text = L.t("Version ", "Версия ") + BuildConfig.VERSION_NAME +
+                          L.t(" · build ", " · сборка ") + BuildConfig.BUILD_TIME
+                      textSize = 12f
+                      setTextColor(Color.GRAY)
+                      setPadding(0, dp(24), 0, 0)
+                  })
+
+                  setContentView(ScrollView(this).apply {
+                      setBackgroundColor(Color.parseColor("#121212"))
+                      addView(root, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                  })
+              }
+          }
+          EOF_3
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/Arsc.kt)
-          cat > app/src/main/java/dev/mylauncher/Arsc.kt <<'EOF_3'
+          cat > app/src/main/java/dev/mylauncher/Arsc.kt <<'EOF_4'
           package dev.mylauncher
 
           /**
@@ -334,9 +414,9 @@ jobs:
                   return done
               }
           }
-          EOF_3
+          EOF_4
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/Axml.kt)
-          cat > app/src/main/java/dev/mylauncher/Axml.kt <<'EOF_4'
+          cat > app/src/main/java/dev/mylauncher/Axml.kt <<'EOF_5'
           package dev.mylauncher
 
           /**
@@ -459,18 +539,18 @@ jobs:
                   return changed
               }
           }
-          EOF_4
+          EOF_5
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/Bin.kt)
-          cat > app/src/main/java/dev/mylauncher/Bin.kt <<'EOF_5'
+          cat > app/src/main/java/dev/mylauncher/Bin.kt <<'EOF_6'
           package dev.mylauncher
 
           object Bin {
               fun u16(b: ByteArray, o: Int): Int = (b[o].toInt() and 0xFF) or ((b[o + 1].toInt() and 0xFF) shl 8)
               fun u32(b: ByteArray, o: Int): Int = u16(b, o) or (u16(b, o + 2) shl 16)
           }
-          EOF_5
+          EOF_6
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/Clone.kt)
-          cat > app/src/main/java/dev/mylauncher/Clone.kt <<'EOF_6'
+          cat > app/src/main/java/dev/mylauncher/Clone.kt <<'EOF_7'
           package dev.mylauncher
 
           import android.app.PendingIntent
@@ -566,15 +646,15 @@ jobs:
 
               /** Делает пропатченные и подписанные копии всех APK игры. */
               fun build(ctx: Context, progress: (String) -> Unit): List<File>? {
-                  fun say(s: String) {
-                      Logger.log(s)
-                      progress(s)
+                  fun say(ru: String, en: String = ru) {
+                      Logger.log(ru)
+                      progress(L.t(en, ru))
                   }
 
                   val ai = try {
                       ctx.packageManager.getApplicationInfo(OLD_PKG, 0)
                   } catch (e: Exception) {
-                      say("Among Us не найдена")
+                      say("Among Us не найдена", "Among Us not found")
                       return null
                   }
                   val sources = ArrayList<String>()
@@ -584,12 +664,12 @@ jobs:
                   val proxyRaw = try {
                       ctx.assets.open("libmain_proxy.so").use { it.readBytes() }
                   } catch (e: Exception) {
-                      say("Нет proxy-библиотеки в приложении: $e")
+                      say("Нет proxy-библиотеки в приложении: $e", "Proxy library missing in the app: $e")
                       return null
                   }
                   val proxy = embedPath(proxyRaw, ctx.applicationInfo.sourceDir)
                   if (proxy == null) {
-                      say("Не удалось вписать путь лаунчера в proxy")
+                      say("Не удалось вписать путь лаунчера в proxy", "Could not embed the launcher path into the proxy")
                       return null
                   }
                   Logger.log("Путь лаунчера для хука: " + ctx.applicationInfo.sourceDir)
@@ -602,7 +682,7 @@ jobs:
                           Logger.log("Мод для встраивания: " + name)
                       }
                   } catch (e: Exception) {
-                      say("Не удалось прочитать встроенные моды: " + e)
+                      say("Не удалось прочитать встроенные моды: " + e, "Could not read built-in mods: " + e)
                   }
                   val cfg = HostSettings.buildConfig(ctx)
                   Logger.log("Файл настроек для копии:\n" + cfg)
@@ -613,7 +693,7 @@ jobs:
                   val work = File(ctx.filesDir, "clone")
                   work.deleteRecursively()
                   work.mkdirs()
-                  say("Свободно места: " + work.usableSpace / (1024 * 1024) + " МБ")
+                  say("Свободно места: " + work.usableSpace / (1024 * 1024) + " МБ", "Free space: " + work.usableSpace / (1024 * 1024) + " MB")
 
                   val outputs = ArrayList<File>()
                   for ((i, path) in sources.withIndex()) {
@@ -621,14 +701,14 @@ jobs:
                       val tmp = File(work, "tmp_" + src.name)
                       val out = File(work, src.name)
                       val t0 = System.currentTimeMillis()
-                      say("(" + (i + 1) + "/" + sources.size + ") Патчу " + src.name)
+                      say("(" + (i + 1) + "/" + sources.size + ") Патчу " + src.name, "(" + (i + 1) + "/" + sources.size + ") Patching " + src.name)
                       val assetsForThisFile = if (src.name == "base.apk") extraAssets else null
                       ApkPatcher.patch(
                           src, tmp, OLD_PKG, NEW_PKG,
                           proxy = if (src.name.contains("arm64")) proxy else null,
                           extraAssets = assetsForThisFile
                       ) { Logger.log("   $it") }
-                      say("(" + (i + 1) + "/" + sources.size + ") Подписываю " + src.name)
+                      say("(" + (i + 1) + "/" + sources.size + ") Подписываю " + src.name, "(" + (i + 1) + "/" + sources.size + ") Signing " + src.name)
                       Signer.sign(tmp, out)
                       tmp.delete()
                       outputs.add(out)
@@ -660,9 +740,9 @@ jobs:
                   }
               }
           }
-          EOF_6
+          EOF_7
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/Console.kt)
-          cat > app/src/main/java/dev/mylauncher/Console.kt <<'EOF_7'
+          cat > app/src/main/java/dev/mylauncher/Console.kt <<'EOF_8'
           package dev.mylauncher
 
           import android.content.Context
@@ -693,9 +773,9 @@ jobs:
                   Logger.log("Команда отправлена в игру: $command")
               }
           }
-          EOF_7
+          EOF_8
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/ConsoleActivity.kt)
-          cat > app/src/main/java/dev/mylauncher/ConsoleActivity.kt <<'EOF_8'
+          cat > app/src/main/java/dev/mylauncher/ConsoleActivity.kt <<'EOF_9'
           package dev.mylauncher
 
           import android.app.Activity
@@ -721,7 +801,7 @@ jobs:
                   val c = cmd.trim()
                   if (c.isEmpty()) return
                   if (!Clone.isInstalled(this)) {
-                      Toast.makeText(this, "Копия игры не установлена", Toast.LENGTH_LONG).show()
+                      Toast.makeText(this, L.t("The game copy is not installed", "Копия игры не установлена"), Toast.LENGTH_LONG).show()
                       return
                   }
                   Console.send(this, c)
@@ -736,6 +816,7 @@ jobs:
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
+                  L.init(this)
                   Logger.init(this)
 
                   val root = LinearLayout(this).apply {
@@ -743,13 +824,17 @@ jobs:
                       setPadding(dp(16), dp(24), dp(16), dp(16))
                   }
                   root.addView(TextView(this).apply {
-                      text = "Консоль команд"
+                      text = L.t("Command console", "Консоль команд")
                       textSize = 22f
                       setTextColor(Color.WHITE)
                   })
                   root.addView(TextView(this).apply {
-                      text = "Команды уходят в запущенную копию игры. Ответ появится всплывающим сообщением поверх игры. " +
-                          "Копия должна быть запущена, команды хоста работают в твоей комнате."
+                      text = L.t(
+                          "Commands go to the running game copy. The reply appears as a pop-up over the game. " +
+                              "The copy must be running; host commands work in your room.",
+                          "Команды уходят в запущенную копию игры. Ответ появится всплывающим сообщением поверх игры. " +
+                              "Копия должна быть запущена, команды хоста работают в твоей комнате."
+                      )
                       textSize = 13f
                       setTextColor(Color.LTGRAY)
                       setPadding(0, dp(8), 0, dp(12))
@@ -764,7 +849,7 @@ jobs:
                   }
                   root.addView(input)
                   root.addView(Button(this).apply {
-                      text = "Отправить"
+                      text = L.t("Send", "Отправить")
                       setOnClickListener {
                           run(input.text.toString())
                           input.setText("")
@@ -772,7 +857,7 @@ jobs:
                   })
 
                   root.addView(TextView(this).apply {
-                      text = "Быстрые команды"
+                      text = L.t("Quick commands", "Быстрые команды")
                       textSize = 15f
                       setTextColor(Color.parseColor("#7FD6C2"))
                       setPadding(0, dp(12), 0, dp(4))
@@ -797,9 +882,9 @@ jobs:
                   })
               }
           }
-          EOF_8
+          EOF_9
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/Diagnostics.kt)
-          cat > app/src/main/java/dev/mylauncher/Diagnostics.kt <<'EOF_9'
+          cat > app/src/main/java/dev/mylauncher/Diagnostics.kt <<'EOF_10'
           package dev.mylauncher
 
           import android.content.Context
@@ -912,9 +997,9 @@ jobs:
                   }
               }
           }
-          EOF_9
+          EOF_10
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/HostSettings.kt)
-          cat > app/src/main/java/dev/mylauncher/HostSettings.kt <<'EOF_10'
+          cat > app/src/main/java/dev/mylauncher/HostSettings.kt <<'EOF_11'
           package dev.mylauncher
 
           import android.content.Context
@@ -925,11 +1010,50 @@ jobs:
               //       R = роль (два числа: количество, шанс %), S = выбор из списка, H = заголовок раздела
               class Item(
                   val key: String,
-                  val label: String,
+                  private val ru: String,
                   val type: Char,
                   val hint: String,
                   val options: List<Pair<String, String>>? = null
+              ) {
+                  /** Подпись на выбранном языке. Русский текст служит ключом для английского перевода. */
+                  val label: String get() = HostSettings.optionLabel(ru)
+              }
+
+              private val EN = mapOf(
+                  "Настройки комнаты" to "Room settings",
+                  "Карта" to "Map",
+                  "Скорость игроков (×)" to "Player speed (×)",
+                  "Обзор команды (×)" to "Crewmate vision (×)",
+                  "Обзор предателей (×)" to "Impostor vision (×)",
+                  "Перезарядка убийства (с)" to "Kill cooldown (s)",
+                  "Дистанция убийства (0, 1 или 2)" to "Kill distance (0, 1 or 2)",
+                  "Общих заданий" to "Common tasks",
+                  "Длинных заданий" to "Long tasks",
+                  "Коротких заданий" to "Short tasks",
+                  "Экстренных собраний на игрока" to "Emergency meetings per player",
+                  "Перезарядка собраний (с)" to "Emergency meeting cooldown (s)",
+                  "Время обсуждения (с)" to "Discussion time (s)",
+                  "Время голосования (с, 0 = без лимита)" to "Voting time (s, 0 = unlimited)",
+                  "Количество предателей" to "Number of impostors",
+                  "Призраки делают задания" to "Ghosts do tasks",
+                  "Показывать роль изгнанного" to "Show the ejected player's role",
+                  "Визуальные задания" to "Visual tasks",
+                  "Анонимное голосование" to "Anonymous votes",
+                  "Роли: количество и шанс в % (через запятую)" to "Roles: count and chance in % (comma separated)",
+                  "Учёный (Scientist)" to "Scientist",
+                  "Инженер (Engineer)" to "Engineer",
+                  "Ангел-хранитель (GuardianAngel)" to "Guardian Angel",
+                  "Оборотень (Shapeshifter)" to "Shapeshifter",
+                  "Член экипажа (Crewmate)" to "Crewmate",
+                  "Предатель (Impostor)" to "Impostor",
+                  "Для проверок (только хост)" to "For testing (host only)",
+                  "Запускать партию в одиночку" to "Start a game alone",
+                  "Не завершать партию автоматически" to "Do not end the game automatically",
+                  "Назначить себе роль после старта" to "Assign myself a role after the start"
               )
+
+              /** Подпись на выбранном языке; всё, чего нет в словаре (названия вроде Tracker), остаётся как есть. */
+              fun optionLabel(ru: String): String = L.t(EN[ru] ?: ru, ru)
 
               private val roleChoices = listOf(
                   "Crewmate" to "Член экипажа (Crewmate)",
@@ -1037,9 +1161,9 @@ jobs:
                   return sb.toString()
               }
           }
-          EOF_10
+          EOF_11
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/Il2CppProbe.kt)
-          cat > app/src/main/java/dev/mylauncher/Il2CppProbe.kt <<'EOF_11'
+          cat > app/src/main/java/dev/mylauncher/Il2CppProbe.kt <<'EOF_12'
           package dev.mylauncher
 
           import android.content.Context
@@ -1206,9 +1330,9 @@ jobs:
                   }
               }
           }
-          EOF_11
+          EOF_12
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/InstallReceiver.kt)
-          cat > app/src/main/java/dev/mylauncher/InstallReceiver.kt <<'EOF_12'
+          cat > app/src/main/java/dev/mylauncher/InstallReceiver.kt <<'EOF_13'
           package dev.mylauncher
 
           import android.content.BroadcastReceiver
@@ -1236,9 +1360,9 @@ jobs:
                   }
               }
           }
-          EOF_12
+          EOF_13
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/Keys.kt)
-          cat > app/src/main/java/dev/mylauncher/Keys.kt <<'EOF_13'
+          cat > app/src/main/java/dev/mylauncher/Keys.kt <<'EOF_14'
           package dev.mylauncher
 
           // Ключ подписи для копии игры (генерируется один раз, только для этого проекта).
@@ -1246,9 +1370,35 @@ jobs:
               const val PRIVATE_PKCS8 = "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCRfG/Gc0y6MS123U925zSZqgRnunjE2IghVQbhPAOIjE7H+eIhiElu5SryOtFtySeeOQe/j42g9T8IcdOEtVioylmHJu2tTEWfx0cqPCeArXXBZrFEDf8kj/KbcivnuNSAYkpcNBN/xXW2cqlxp/dCR+B8Gwhjr718FaGYaaZ85XbGUCPs5RNZaq1y8L5MJEMmKmveTfuoF3PWtS+dEQs2l+GBMVrh89nDPx/4afj3E182gGXVHD3Jj+bFUqYTZ6zmRAyX6IAyhv9v2rq5f0S4neGEW/9uOzo6iLtyXOH82qTVZEpe2LAlrjDAalTDkQGICT6yFtJv85RN/Zf7XjoZAgMBAAECggEABMg7aTO+UbHls3dRRHCBRjE4/EZzORgSbXMzr3oRdjyBS9vpPb6AdACltPR9R2eg72VsFEdiosNz0OR1g/JtNP1u58ritv/IwBiOBcqYQhoM+aKwubK7y+kV91uq4jf2UoCWUQDaEc14cdsM3qktimjZJD1688IvbzzwNxWt88yPR3fgYkJeHtkL0Wi82mdGTPV0oI8tGvWqPk6LjflR0CwqtgvL175PrjXhdzJiMeJCC+fgLswLu3actNxBEZETs/GEY8zTGyEuomy7jDZf5kYE22f8mPY4iy8elQhGTGhEISlm6+udDsx/k4xl79epbp4rMBm9HJhJstDNI4iyKQKBgQDH3++e4txRbBRa1MTLW/dId6rV6e+wrCfpWQX+AidZALAYvC6jCZ2Of54ah+8MqU4pVuS4Nj9UMDQwIRP5zpd38Xo824y6yefksujWpU+DQGof+f1Y61lHTob9TM2qvMPkSmRNkyTMKPxVrWrn4K60q80s09TevWKesTq6LJxXfQKBgQC6VsCxd9FrWIifNqh+JbJOj6nqWAt8jGRmv/gxaob8KXbAE+IpXQ0QyztEe0lqONoo0wvOpSjarxcFxfCSVS2zDFNpDpfymyb/NvJaQpfTl26XFzfq7MmuGejMPqsCgfNkzzvnwdof6q8uBnanhUeeUtsUX8xqAJyNuDzs/vLHzQKBgFlmFyZo8ARXJC+QVUlkJBG8vKObVAMgrWVY1S5Mxk6v2RPnL7Dqvxcai5vwSwLNw1EINZsTYHYGbYFNekLUnbkfP/5ycNqnLlqDj1Nac1sQd6c/yIp6Ed+sBwLK1H7WmYPFpmFwPBg5CMxFmbiHLX1QDqBLSz4pVTAHs23MQE19AoGBAKe7ia72TROU2T6AJAGRi0S+e1QQNx7A/WukaBSLcMCxzkwuWcmkEivI1Sva0oYEcRSIjTtRXkoji9TNjbUbaYyfjsGluk9PLDZVzqhDA4oa6RimdNZKmWzXs7+Otb8HHQHkrWb8D43lYhVLCinXhlVU/hID/ex5anMDogwvnnkNAoGBAJWDQL+Au+BA+aTtU9/+Dd7DcSi1E41X90ENxZKJFrHBo2eOnUEY469DdM8+ZugvxDjYi5ucuhVE+0uD0BqGcJOSdscUNZJqIJ8yZrKTmyI2nH3uJuLUKiV42iTnEsFNhfv4bk7oC471elDgIQBT78wTCOOZqL32JosBnBRz/UwI"
               const val CERT_X509 = "MIIDQzCCAiugAwIBAgIUJtl3xEfHRTyz5ohrxe92wDcNOaswDQYJKoZIhvcNAQELBQAwMDEZMBcGA1UEAwwQTXlMYXVuY2hlciBDbG9uZTETMBEGA1UECgwKTXlMYXVuY2hlcjAgFw0yNjExMjkxMTEyMzlaGA8yMDc2MTExNjExMTIzOVowMDEZMBcGA1UEAwwQTXlMYXVuY2hlciBDbG9uZTETMBEGA1UECgwKTXlMYXVuY2hlcjCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAJF8b8ZzTLoxLXbdT3bnNJmqBGe6eMTYiCFVBuE8A4iMTsf54iGISW7lKvI60W3JJ545B7+PjaD1Pwhx04S1WKjKWYcm7a1MRZ/HRyo8J4CtdcFmsUQN/ySP8ptyK+e41IBiSlw0E3/FdbZyqXGn90JH4HwbCGOvvXwVoZhppnzldsZQI+zlE1lqrXLwvkwkQyYqa95N+6gXc9a1L50RCzaX4YExWuHz2cM/H/hp+PcTXzaAZdUcPcmP5sVSphNnrOZEDJfogDKG/2/aurl/RLid4YRb/247OjqIu3Jc4fzapNVkSl7YsCWuMMBqVMORAYgJPrIW0m/zlE39l/teOhkCAwEAAaNTMFEwHQYDVR0OBBYEFALRj2To1hk85BR920v557tsF8RZMB8GA1UdIwQYMBaAFALRj2To1hk85BR920v557tsF8RZMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEBAAA4mihVm18OMlZfAHccIv6aQ3CjMwf4DeRCov7jkEaW7ikH40wS6RmEDXM2xfLZ9zjp9bTzzrEVrLWnKTr/E7grOcNxFz3x9xbMJJpexdeR0lBvzO4YxTxyFRlVoPdu1ddcPjfjgnEGDicVigSRRkZN6+gXlfRJL1PQ/oCXJkwTZrOTbLcdc84j02xqW9rVJhG9BSv/JZxLJrA44JIVRMHUciSLFkXqWzmtNKiUfi4dfPTE1nNW8i1rMbVXjPjKUHYhxQ5EQe6BnVMJO05hVrTsi7eevdPC0GJb5IE1u0TfqhEznsGEEC+/eLKWM0zwEUQ50exlce9nnjViUCrVfrw="
           }
-          EOF_13
+          EOF_14
+          mkdir -p $(dirname app/src/main/java/dev/mylauncher/L.kt)
+          cat > app/src/main/java/dev/mylauncher/L.kt <<'EOF_15'
+          package dev.mylauncher
+
+          import android.content.Context
+
+          /** Язык интерфейса. По умолчанию английский; выбор хранится в настройках приложения. */
+          object L {
+              @Volatile
+              var lang: String = "en"
+
+              private fun prefs(ctx: Context) = ctx.getSharedPreferences("app", Context.MODE_PRIVATE)
+
+              fun init(ctx: Context) {
+                  lang = prefs(ctx).getString("lang", "en") ?: "en"
+              }
+
+              fun set(ctx: Context, value: String) {
+                  prefs(ctx).edit().putString("lang", value).apply()
+                  lang = value
+              }
+
+              /** Возвращает английский или русский текст в зависимости от выбранного языка. */
+              fun t(en: String, ru: String): String = if (lang == "ru") ru else en
+          }
+          EOF_15
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/LogActivity.kt)
-          cat > app/src/main/java/dev/mylauncher/LogActivity.kt <<'EOF_14'
+          cat > app/src/main/java/dev/mylauncher/LogActivity.kt <<'EOF_16'
           package dev.mylauncher
 
           import android.app.Activity
@@ -1272,6 +1422,7 @@ jobs:
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
+                  L.init(this)
                   Logger.init(this)
 
                   val root = LinearLayout(this).apply {
@@ -1282,15 +1433,15 @@ jobs:
 
                   val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
                   bar.addView(Button(this).apply {
-                      text = "Копировать"
+                      text = L.t("Copy", "Копировать")
                       setOnClickListener {
                           val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                           cm.setPrimaryClip(ClipData.newPlainText("log", Logger.read()))
-                          Toast.makeText(this@LogActivity, "Скопировано", Toast.LENGTH_SHORT).show()
+                          Toast.makeText(this@LogActivity, L.t("Copied", "Скопировано"), Toast.LENGTH_SHORT).show()
                       }
                   }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                   bar.addView(Button(this).apply {
-                      text = "Очистить"
+                      text = L.t("Clear", "Очистить")
                       setOnClickListener {
                           Logger.clear()
                           logView.text = ""
@@ -1311,9 +1462,9 @@ jobs:
                   setContentView(root)
               }
           }
-          EOF_14
+          EOF_16
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/LogReceiver.kt)
-          cat > app/src/main/java/dev/mylauncher/LogReceiver.kt <<'EOF_15'
+          cat > app/src/main/java/dev/mylauncher/LogReceiver.kt <<'EOF_17'
           package dev.mylauncher
 
           import android.content.BroadcastReceiver
@@ -1328,9 +1479,9 @@ jobs:
                   Logger.log("[ИГРА] $msg")
               }
           }
-          EOF_15
+          EOF_17
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/Logger.kt)
-          cat > app/src/main/java/dev/mylauncher/Logger.kt <<'EOF_16'
+          cat > app/src/main/java/dev/mylauncher/Logger.kt <<'EOF_18'
           package dev.mylauncher
 
           import android.content.Context
@@ -1377,9 +1528,9 @@ jobs:
                   }
               }
           }
-          EOF_16
+          EOF_18
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/MainActivity.kt)
-          cat > app/src/main/java/dev/mylauncher/MainActivity.kt <<'EOF_17'
+          cat > app/src/main/java/dev/mylauncher/MainActivity.kt <<'EOF_19'
           package dev.mylauncher
 
           import android.app.Activity
@@ -1409,6 +1560,7 @@ jobs:
               private lateinit var modsBox: LinearLayout
               private lateinit var cloneStatus: TextView
               @Volatile private var busy = false
+              private var builtLang = ""
 
               private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
@@ -1425,6 +1577,8 @@ jobs:
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
+                  L.init(this)
+                  builtLang = L.lang
                   Logger.init(this)
                   store = ModStore(this)
 
@@ -1433,43 +1587,46 @@ jobs:
                       setPadding(dp(16), dp(24), dp(16), dp(16))
                   }
                   root.addView(text("Among Hosters", 26f))
-                  root.addView(text("Версия " + BuildConfig.VERSION_NAME + " · сборка " + BuildConfig.BUILD_TIME, 12f, Color.GRAY))
+                  root.addView(text(L.t("Version ", "Версия ") + BuildConfig.VERSION_NAME + L.t(" · build ", " · сборка ") + BuildConfig.BUILD_TIME, 12f, Color.GRAY))
                   status = text("", 15f, Color.LTGRAY).apply { setPadding(0, dp(8), 0, dp(12)) }
                   root.addView(status)
 
-                  root.addView(button("Запустить Among Us") { launchGame() })
-                  root.addView(button("Добавить мод (файл)") { pickMod() })
-                  root.addView(button("Консоль команд") {
+                  root.addView(button(L.t("Launch Among Us", "Запустить Among Us")) { launchGame() })
+                  root.addView(button(L.t("Add mod (file)", "Добавить мод (файл)")) { pickMod() })
+                  root.addView(button(L.t("Command console", "Консоль команд")) {
                       startActivity(Intent(this, ConsoleActivity::class.java))
                   })
-                  root.addView(button("Настройки комнаты (host)") {
+                  root.addView(button(L.t("Host settings", "Настройки хоста")) {
                       startActivity(Intent(this, SettingsActivity::class.java))
                   })
-                  root.addView(button("Проверить IL2CPP API") {
+                  root.addView(button(L.t("Check IL2CPP API", "Проверить IL2CPP API")) {
                       Thread {
                           Il2CppProbe.run(this) { }
-                          runOnUiThread { Toast.makeText(this, "Готово, смотри лог", Toast.LENGTH_SHORT).show() }
+                          runOnUiThread { Toast.makeText(this, L.t("Done, see the log", "Готово, смотри лог"), Toast.LENGTH_SHORT).show() }
                       }.start()
                   })
-                  root.addView(button("Диагностика") {
+                  root.addView(button(L.t("Diagnostics", "Диагностика")) {
                       Thread {
                           Diagnostics.run(this, store)
-                          runOnUiThread { Toast.makeText(this, "Готово, смотри лог", Toast.LENGTH_SHORT).show() }
+                          runOnUiThread { Toast.makeText(this, L.t("Done, see the log", "Готово, смотри лог"), Toast.LENGTH_SHORT).show() }
                       }.start()
                   })
 
-                  root.addView(text("Модная копия игры", 18f).apply { setPadding(0, dp(16), 0, dp(4)) })
+                  root.addView(text(L.t("Modded game copy", "Модная копия игры"), 18f).apply { setPadding(0, dp(16), 0, dp(4)) })
                   cloneStatus = text("", 14f, Color.LTGRAY)
                   root.addView(cloneStatus)
-                  root.addView(button("Создать / обновить копию") { startClone() })
-                  root.addView(button("Запустить копию") { launchClone() })
-                  root.addView(button("Удалить копию") { removeClone() })
+                  root.addView(button(L.t("Create / update copy", "Создать / обновить копию")) { startClone() })
+                  root.addView(button(L.t("Launch copy", "Запустить копию")) { launchClone() })
+                  root.addView(button(L.t("Delete copy", "Удалить копию")) { removeClone() })
 
-                  root.addView(text("Моды", 18f).apply { setPadding(0, dp(16), 0, dp(4)) })
+                  root.addView(text(L.t("Mods", "Моды"), 18f).apply { setPadding(0, dp(16), 0, dp(4)) })
                   modsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
                   root.addView(modsBox)
 
-                  root.addView(button("Показать лог") {
+                  root.addView(button(L.t("Settings", "Настройки")) {
+                      startActivity(Intent(this, AppSettingsActivity::class.java))
+                  })
+                  root.addView(button(L.t("Show log", "Показать лог")) {
                       startActivity(Intent(this, LogActivity::class.java))
                   }.apply { (this as Button).setPadding(dp(8), dp(8), dp(8), dp(8)) })
 
@@ -1482,6 +1639,11 @@ jobs:
 
               override fun onResume() {
                   super.onResume()
+                  L.init(this)
+                  if (L.lang != builtLang) { // язык сменили в настройках: перестраиваем экран
+                      recreate()
+                      return
+                  }
                   refresh()
               }
 
@@ -1491,16 +1653,16 @@ jobs:
                   } catch (_: Exception) {
                       null
                   }
-                  status.text = if (ver != null) "Among Us найдена, версия $ver" else "Among Us не найдена на этом устройстве"
+                  status.text = if (ver != null) L.t("Among Us found, version ", "Among Us найдена, версия ") + ver else L.t("Among Us not found on this device", "Among Us не найдена на этом устройстве")
 
                   if (!busy) {
-                      cloneStatus.text = if (Clone.isInstalled(this)) "Копия установлена" else "Копия не установлена"
+                      cloneStatus.text = if (Clone.isInstalled(this)) L.t("Copy installed", "Копия установлена") else L.t("Copy not installed", "Копия не установлена")
                   }
 
                   modsBox.removeAllViews()
                   val mods = store.list()
                   if (mods.isEmpty()) {
-                      modsBox.addView(text("Модов пока нет. Подходят файлы .so и архивы .zip с .so внутри", 14f, Color.GRAY))
+                      modsBox.addView(text(L.t("No mods yet. Supported: .so files and .zip archives containing .so files", "Модов пока нет. Подходят файлы .so и архивы .zip с .so внутри"), 14f, Color.GRAY))
                   }
                   for (m in mods) {
                       val row = LinearLayout(this).apply {
@@ -1508,14 +1670,14 @@ jobs:
                           setPadding(0, dp(4), 0, dp(4))
                       }
                       val sw = Switch(this).apply {
-                          text = m.name + " (" + m.sizeKb + " КБ)"
+                          text = m.name + " (" + m.sizeKb + L.t(" KB)", " КБ)")
                           setTextColor(Color.WHITE)
                           isChecked = m.enabled
                           setOnCheckedChangeListener { _, checked -> store.setEnabled(m.name, checked) }
                       }
                       row.addView(sw, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                       row.addView(Button(this).apply {
-                          text = "Удалить"
+                          text = L.t("Delete", "Удалить")
                           setOnClickListener {
                               store.delete(m.name)
                               refresh()
@@ -1528,7 +1690,7 @@ jobs:
               private fun launchGame() {
                   val intent = packageManager.getLaunchIntentForPackage(AMONG_US)
                   if (intent == null) {
-                      Toast.makeText(this, "Among Us не установлена", Toast.LENGTH_LONG).show()
+                      Toast.makeText(this, L.t("Among Us is not installed", "Among Us не установлена"), Toast.LENGTH_LONG).show()
                       Logger.log("Launch failed: Among Us not installed")
                   } else {
                       Logger.log("Launching Among Us")
@@ -1554,12 +1716,12 @@ jobs:
                       try {
                           val name = store.import(uri)
                           runOnUiThread {
-                              Toast.makeText(this, "Добавлено: $name", Toast.LENGTH_SHORT).show()
+                              Toast.makeText(this, L.t("Added: ", "Добавлено: ") + name, Toast.LENGTH_SHORT).show()
                               refresh()
                           }
                       } catch (e: Exception) {
                           Logger.log("Import error: " + e)
-                          runOnUiThread { Toast.makeText(this, "Ошибка импорта, см. лог", Toast.LENGTH_LONG).show() }
+                          runOnUiThread { Toast.makeText(this, L.t("Import error, see the log", "Ошибка импорта, см. лог"), Toast.LENGTH_LONG).show() }
                       }
                   }.start()
               }
@@ -1567,7 +1729,7 @@ jobs:
               private fun startClone() {
                   if (busy) return
                   if (!packageManager.canRequestPackageInstalls()) {
-                      Toast.makeText(this, "Разреши установку приложений из этого источника и вернись", Toast.LENGTH_LONG).show()
+                      Toast.makeText(this, L.t("Allow installing apps from this source, then come back", "Разреши установку приложений из этого источника и вернись"), Toast.LENGTH_LONG).show()
                       startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
                       return
                   }
@@ -1578,13 +1740,13 @@ jobs:
                       try {
                           val files = Clone.build(this) { msg -> runOnUiThread { cloneStatus.text = msg } }
                           if (files != null) {
-                              runOnUiThread { cloneStatus.text = "Отправляю в установщик..." }
+                              runOnUiThread { cloneStatus.text = L.t("Sending to the installer...", "Отправляю в установщик...") }
                               Clone.install(this, files)
-                              runOnUiThread { cloneStatus.text = "Подтверди установку в системном окне" }
+                              runOnUiThread { cloneStatus.text = L.t("Confirm the installation in the system dialog", "Подтверди установку в системном окне") }
                           }
                       } catch (e: Throwable) {
                           Logger.log("CLONE ERROR: " + android.util.Log.getStackTraceString(e))
-                          runOnUiThread { cloneStatus.text = "Ошибка, смотри лог" }
+                          runOnUiThread { cloneStatus.text = L.t("Error, see the log", "Ошибка, смотри лог") }
                       } finally {
                           Clone.cleanup(this)
                           busy = false
@@ -1596,7 +1758,7 @@ jobs:
               private fun launchClone() {
                   val intent = packageManager.getLaunchIntentForPackage(Clone.NEW_PKG)
                   if (intent == null) {
-                      Toast.makeText(this, "Копия не установлена", Toast.LENGTH_LONG).show()
+                      Toast.makeText(this, L.t("Copy is not installed", "Копия не установлена"), Toast.LENGTH_LONG).show()
                   } else {
                       Logger.log("Launching clone")
                       startActivity(intent)
@@ -1607,9 +1769,9 @@ jobs:
                   startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:" + Clone.NEW_PKG)))
               }
           }
-          EOF_17
+          EOF_19
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/ModStore.kt)
-          cat > app/src/main/java/dev/mylauncher/ModStore.kt <<'EOF_18'
+          cat > app/src/main/java/dev/mylauncher/ModStore.kt <<'EOF_20'
           package dev.mylauncher
 
           import android.content.Context
@@ -1665,9 +1827,9 @@ jobs:
                   Logger.log("Mod deleted: $name")
               }
           }
-          EOF_18
+          EOF_20
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/SettingsActivity.kt)
-          cat > app/src/main/java/dev/mylauncher/SettingsActivity.kt <<'EOF_19'
+          cat > app/src/main/java/dev/mylauncher/SettingsActivity.kt <<'EOF_21'
           package dev.mylauncher
 
           import android.app.Activity
@@ -1715,6 +1877,7 @@ jobs:
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
+                  L.init(this)
                   Logger.init(this)
 
                   val root = LinearLayout(this).apply {
@@ -1722,13 +1885,17 @@ jobs:
                       setPadding(dp(16), dp(24), dp(16), dp(24))
                   }
                   root.addView(TextView(this).apply {
-                      text = "Настройки хоста"
+                      text = L.t("Host settings", "Настройки хоста")
                       textSize = 22f
                       setTextColor(Color.WHITE)
                   })
                   root.addView(TextView(this).apply {
-                      text = "Отмечай галочкой только то, что хочешь менять, остальное игра оставит как есть. " +
-                          "Изменения попадают в игру при «Создать / обновить копию» и применяются, когда ты создаёшь комнату."
+                      text = L.t(
+                          "Tick only what you want to change; the game keeps everything else as is. " +
+                              "Changes go into the game when you press \"Create / update copy\" and apply when you create a room.",
+                          "Отмечай галочкой только то, что хочешь менять, остальное игра оставит как есть. " +
+                              "Изменения попадают в игру при «Создать / обновить копию» и применяются, когда ты создаёшь комнату."
+                      )
                       textSize = 13f
                       setTextColor(Color.LTGRAY)
                       setPadding(0, dp(8), 0, dp(12))
@@ -1778,7 +1945,7 @@ jobs:
                               val opts = item.options ?: emptyList()
                               spinner = Spinner(this).apply {
                                   adapter = ArrayAdapter(
-                                      this@SettingsActivity, android.R.layout.simple_spinner_dropdown_item, opts.map { it.second }
+                                      this@SettingsActivity, android.R.layout.simple_spinner_dropdown_item, opts.map { HostSettings.optionLabel(it.second) }
                                   )
                                   setSelection(opts.indexOfFirst { it.first == saved }.coerceAtLeast(0))
                               }
@@ -1794,14 +1961,14 @@ jobs:
                   }
 
                   root.addView(Button(this).apply {
-                      text = "Сохранить"
+                      text = L.t("Save", "Сохранить")
                       setOnClickListener {
                           save()
-                          Toast.makeText(this@SettingsActivity, "Сохранено. Пересоздай копию, чтобы применить.", Toast.LENGTH_LONG).show()
+                          Toast.makeText(this@SettingsActivity, L.t("Saved. Re-create the copy to apply.", "Сохранено. Пересоздай копию, чтобы применить."), Toast.LENGTH_LONG).show()
                       }
                   })
                   root.addView(Button(this).apply {
-                      text = "Сбросить всё"
+                      text = L.t("Reset all", "Сбросить всё")
                       setOnClickListener {
                           HostSettings.resetAll(this@SettingsActivity)
                           recreate()
@@ -1835,9 +2002,9 @@ jobs:
                   super.onPause()
               }
           }
-          EOF_19
+          EOF_21
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/Signer.kt)
-          cat > app/src/main/java/dev/mylauncher/Signer.kt <<'EOF_20'
+          cat > app/src/main/java/dev/mylauncher/Signer.kt <<'EOF_22'
           package dev.mylauncher
 
           import android.util.Base64
@@ -1867,9 +2034,9 @@ jobs:
                       .sign()
               }
           }
-          EOF_20
+          EOF_22
           mkdir -p $(dirname app/src/main/java/dev/mylauncher/hook/GameHook.java)
-          cat > app/src/main/java/dev/mylauncher/hook/GameHook.java <<'EOF_21'
+          cat > app/src/main/java/dev/mylauncher/hook/GameHook.java <<'EOF_23'
           package dev.mylauncher.hook;
 
           import android.app.Activity;
@@ -2134,22 +2301,22 @@ jobs:
                   }
               }
           }
-          EOF_21
+          EOF_23
           mkdir -p $(dirname build.gradle.kts)
-          cat > build.gradle.kts <<'EOF_22'
+          cat > build.gradle.kts <<'EOF_24'
           plugins {
               id("com.android.application") version "8.5.2" apply false
               id("org.jetbrains.kotlin.android") version "1.9.24" apply false
           }
-          EOF_22
+          EOF_24
           mkdir -p $(dirname gradle.properties)
-          cat > gradle.properties <<'EOF_23'
+          cat > gradle.properties <<'EOF_25'
           org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
           android.useAndroidX=true
           kotlin.code.style=official
-          EOF_23
+          EOF_25
           mkdir -p $(dirname native/host_mod.c)
-          cat > native/host_mod.c <<'EOF_24'
+          cat > native/host_mod.c <<'EOF_26'
           /*
            * Мод «host settings»: применяет настройки комнаты и ролей из файла host_settings.cfg
            * (его создаёт лаунчер), просит игру разослать их всем и умеет назначить роль хосту.
@@ -2939,9 +3106,9 @@ jobs:
               sprintf(buf, "host mod: применено настроек: %d, SyncOptions вызван. Проверь настройки комнаты.", applied);
               api->log(buf);
           }
-          EOF_24
+          EOF_26
           mkdir -p $(dirname native/proxy.c)
-          cat > native/proxy.c <<'EOF_25'
+          cat > native/proxy.c <<'EOF_27'
           #define _GNU_SOURCE
           #include <jni.h>
           #include <dlfcn.h>
@@ -4148,9 +4315,9 @@ jobs:
 
               return version;
           }
-          EOF_25
+          EOF_27
           mkdir -p $(dirname settings.gradle.kts)
-          cat > settings.gradle.kts <<'EOF_26'
+          cat > settings.gradle.kts <<'EOF_28'
           pluginManagement {
               repositories {
                   google()
@@ -4167,7 +4334,7 @@ jobs:
           }
           rootProject.name = "MyLauncher"
           include(":app")
-          EOF_26
+          EOF_28
 
       - name: Build proxy library
         run: |
